@@ -142,11 +142,25 @@ fn run_gateway(
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(work_dir) = &cli.work_dir {
-        std::env::set_current_dir(work_dir)?;
+    let is_win_service = cfg!(windows) && (cli.service || cli.windows_service);
+    if let Some(work_dir) = &cli.work_dir
+        && let Err(err) = std::env::set_current_dir(work_dir)
+    {
+        if is_win_service {
+            service::append_service_error_log(None, &format!("set_current_dir failed: {err:#}"));
+        }
+        return Err(err.into());
     }
-    if let Some(env_file) = &cli.env_file {
-        service::load_env_file(env_file)?;
+    if let Some(env_file) = &cli.env_file
+        && let Err(err) = service::load_env_file(env_file)
+    {
+        if is_win_service {
+            service::append_service_error_log(
+                cli.work_dir.as_deref(),
+                &format!("load_env_file failed: {err:#}"),
+            );
+        }
+        return Err(err);
     }
 
     if let Some(Commands::Service { action }) = cli.command {

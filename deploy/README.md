@@ -46,7 +46,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 2. 解压至目标部署目录（示例使用 /opt/sshward）
 sudo mkdir -p /opt/sshward
-sudo tar -xzf sshward-v0.2.0-linux-x86_64.tar.gz --strip-components=1 -C /opt/sshward
+sudo tar -xzf sshward-v0.2.1-linux-x86_64.tar.gz --strip-components=1 -C /opt/sshward
 cd /opt/sshward
 
 # 3. 验证可执行文件版本
@@ -56,9 +56,9 @@ cd /opt/sshward
 #### Windows PowerShell
 
 ```powershell
-Get-FileHash .\sshward-v0.2.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\sshward-v0.2.0-windows-x86_64.zip -DestinationPath C:\sshward
-cd C:\sshward\sshward-v0.2.0-windows-x86_64
+Get-FileHash .\sshward-v0.2.1-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\sshward-v0.2.1-windows-x86_64.zip -DestinationPath C:\sshward
+cd C:\sshward\sshward-v0.2.1-windows-x86_64
 .\sshward.exe --version
 ```
 

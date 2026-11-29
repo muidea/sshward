@@ -36,10 +36,11 @@ pub fn parse_env_line(line: &str) -> Option<(String, String)> {
     Some((key.to_string(), unquoted.to_string()))
 }
 
-/// 在启动异步运行时之前加载环境变量文件（单线程上下文）
+/// 在启动异步运行时之前加载环境变量文件（单线程上下文，自动兼容并剥离 UTF-8 BOM）
 pub fn load_env_file(path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read env file {}", path.display()))?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     for line in content.lines() {
         if let Some((k, v)) = parse_env_line(line) {
             // SAFETY: invoked synchronously during startup before creating any worker threads.
@@ -49,6 +50,67 @@ pub fn load_env_file(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 去除 Windows `canonicalize` 可能带来的 `\\?\` 长路径前缀以及非根目录末尾反斜杠
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clean_windows_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if stripped.len() > 3 && (stripped.ends_with('\\') || stripped.ends_with('/')) {
+        stripped.trim_end_matches(['\\', '/']).to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// 构造传给 Windows SCM (`sc.exe create ... binPath= <value>`) 的完整命令行
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_windows_bin_path(paths: &ServicePaths) -> String {
+    let mut parts = vec![
+        format!("\"{}\"", clean_windows_path(&paths.exe_path)),
+        "--windows-service".to_string(),
+        "--service-name".to_string(),
+        format!("\"{}\"", paths.service_name),
+        "--work-dir".to_string(),
+        format!("\"{}\"", clean_windows_path(&paths.work_dir)),
+        "--app-config".to_string(),
+        format!("\"{}\"", clean_windows_path(&paths.app_config)),
+        "--config".to_string(),
+        format!("\"{}\"", clean_windows_path(&paths.config)),
+    ];
+    if let Some(env_file) = &paths.env_file {
+        parts.push("--env-file".to_string());
+        parts.push(format!("\"{}\"", clean_windows_path(env_file)));
+    }
+    parts.join(" ")
+}
+
+/// 在 Windows SCM 无控制台模式下，将致命启动/运行错误追加写入 `data/service-error.log`
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn append_service_error_log(work_dir: Option<&Path>, msg: &str) {
+    let base = match work_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(_) => return,
+        },
+    };
+    let data_dir = base.join("data");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join("service-error.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use std::io::Write;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
 }
 
 /// 向 systemd `NOTIFY_SOCKET` 发送状态通知（如 `READY=1` / `STOPPING=1`）
@@ -208,26 +270,13 @@ pub fn install_service(paths: &ServicePaths) -> Result<()> {
 
     #[cfg(windows)]
     {
-        let mut bin_parts = vec![
-            format!("\"{}\"", paths.exe_path.display()),
-            "--windows-service".to_string(),
-            "--work-dir".to_string(),
-            format!("\"{}\"", paths.work_dir.display()),
-            "--app-config".to_string(),
-            format!("\"{}\"", paths.app_config.display()),
-            "--config".to_string(),
-            format!("\"{}\"", paths.config.display()),
-        ];
-        if let Some(env_file) = &paths.env_file {
-            bin_parts.push("--env-file".to_string());
-            bin_parts.push(format!("\"{}\"", env_file.display()));
-        }
-        let bin_path_arg = format!("binPath= {}", bin_parts.join(" "));
+        let bin_path_val = build_windows_bin_path(paths);
         let status = Command::new("sc.exe")
             .args([
                 "create",
                 &paths.service_name,
-                &bin_path_arg,
+                "binPath=",
+                &bin_path_val,
                 "start=",
                 "auto",
                 "DisplayName=",
@@ -489,6 +538,11 @@ where
         };
         let _ = monitor_thread.join();
 
+        if let Err(ref err) = res {
+            tracing::error!(error = %err, "windows service exited with error");
+            append_service_error_log(None, &format!("windows service error: {err:#}"));
+        }
+
         let exit_code = if res.is_ok() { 0 } else { 1066 };
         set_state(handle, SERVICE_STOPPED, 0, exit_code, 0);
     }
@@ -560,5 +614,38 @@ mod tests {
         assert!(unit.contains("KillSignal=SIGTERM"));
         assert!(unit.contains("EnvironmentFile=/opt/sshward/data/secrets.env"));
         assert!(unit.contains("ExecStart=/opt/sshward/sshward --service"));
+    }
+
+    #[test]
+    fn load_env_file_strips_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("sshward-env-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let env_path = dir.join("bom.env");
+        std::fs::write(&env_path, "\u{feff}SSHWARD_BOM_TEST_KEY=\"bom-ok\"\n").unwrap();
+
+        load_env_file(&env_path).unwrap();
+        assert_eq!(std::env::var("SSHWARD_BOM_TEST_KEY").unwrap(), "bom-ok");
+        // SAFETY: cleanup test-only environment variable.
+        unsafe {
+            std::env::remove_var("SSHWARD_BOM_TEST_KEY");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_windows_bin_path_quotes_args_and_strips_unc_prefix() {
+        let bin = build_windows_bin_path(&ServicePaths {
+            service_name: "SSHWard".into(),
+            exe_path: PathBuf::from(r"\\?\C:\sshward\sshward.exe"),
+            work_dir: PathBuf::from(r"\\?\C:\sshward\"),
+            app_config: PathBuf::from(r"config\application.toml"),
+            config: PathBuf::from(r"config\sshward.toml"),
+            env_file: Some(PathBuf::from(r"\\?\C:\sshward\data\secrets.env")),
+            user_scope: false,
+        });
+        assert_eq!(
+            bin,
+            r#""C:\sshward\sshward.exe" --windows-service --service-name "SSHWard" --work-dir "C:\sshward" --app-config "config\application.toml" --config "config\sshward.toml" --env-file "C:\sshward\data\secrets.env""#
+        );
     }
 }

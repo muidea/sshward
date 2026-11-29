@@ -27,11 +27,26 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-ENV_FILE="$APP_DIR/data/secrets.env"
+DATA_DIR="$APP_DIR/data"
+ENV_FILE="$DATA_DIR/secrets.env"
 if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Missing secrets file: $ENV_FILE" >&2
-  echo "Create it first from deploy/secrets.env.example (chmod 600 data/secrets.env)." >&2
-  exit 1
+  mkdir -p "$DATA_DIR"
+  gen_hex32() {
+    if command -v openssl >/dev/null 2>&1; then
+      openssl rand -hex 32
+    else
+      od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+    fi
+  }
+  cat > "$ENV_FILE" <<EOF
+SSHWARD_JWT_SECRET="$(gen_hex32)"
+SSHWARD_VAULT_MASTER_KEY="$(gen_hex32)"
+SSHWARD_INIT_ADMIN_USER="admin"
+SSHWARD_INIT_ADMIN_PASSWORD="ChangeMe@2026!"
+RUST_LOG="info"
+EOF
+  chmod 600 "$ENV_FILE"
+  echo "Generated $ENV_FILE with random secrets (default initial login: admin / ChangeMe@2026!). Back up SSHWARD_VAULT_MASTER_KEY safely."
 fi
 
 if [[ "$SCOPE_FLAG" == "--user" ]]; then

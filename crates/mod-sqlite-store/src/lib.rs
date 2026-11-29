@@ -93,8 +93,15 @@ impl Lifecycle for SqliteStoreInitiator {
             }
         }
 
-        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", storage_cfg.sqlite_path))
-            .map_err(|e| FrameworkError::InvalidConfig(format!("invalid sqlite path: {e}")))?
+        let base_opts = if storage_cfg.sqlite_path == ":memory:"
+            || storage_cfg.sqlite_path.starts_with("file:")
+        {
+            SqliteConnectOptions::from_str(&format!("sqlite://{}", storage_cfg.sqlite_path))
+                .map_err(|e| FrameworkError::InvalidConfig(format!("invalid sqlite path: {e}")))?
+        } else {
+            SqliteConnectOptions::new().filename(&storage_cfg.sqlite_path)
+        };
+        let opts = base_opts
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
