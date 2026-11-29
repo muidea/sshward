@@ -75,6 +75,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
       - name: Modorch preflight check
         run: |
           if [ -f .agents/skills/modorch-app-development/scripts/preflight.py ]; then
