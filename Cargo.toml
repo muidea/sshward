@@ -69,7 +69,7 @@ uuid = { version = "1.16", features = ["v4"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [package]
-name = "bastion-gateway"
+name = "sshward"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

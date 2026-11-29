@@ -5,12 +5,12 @@ use bastion_core::model::{
     LoginResponse, SessionAuditRecord, TicketResponse, UpdateCredentialRequest,
     UpdateGrantsRequest, UserRole,
 };
-use bastion_gateway::{BuildOptions, build_application};
 use futures::{SinkExt, StreamExt};
 use modorch::ShutdownOptions;
 use modorch::config::CompositionConfig;
 use russh::server::{Auth, ChannelOpenHandle, Handler as SshServerHandler, Msg, Server, Session};
 use russh::{Channel, ChannelId, Pty};
+use sshward::{BuildOptions, build_application};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,12 +21,12 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 #[tokio::test]
 async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
     let tmp = TempDir::new().unwrap();
-    let db_path = tmp.path().join("bastion.db");
+    let db_path = tmp.path().join("sshward.db");
     let rec_dir = tmp.path().join("recordings");
 
     let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
     let mut bastion_config =
-        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
     bastion_config.server.listen_addr = "127.0.0.1:0".into();
     bastion_config.storage.sqlite_path = db_path.to_string_lossy().into_owned();
     bastion_config.audit.storage_dir = rec_dir.to_string_lossy().into_owned();
@@ -459,7 +459,7 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
     let app_config_2 =
         CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
     let mut bastion_config_2 =
-        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
     bastion_config_2.server.listen_addr = "127.0.0.1:0".into();
     bastion_config_2.storage.sqlite_path = db_path.to_string_lossy().into_owned();
     bastion_config_2.audit.storage_dir = rec_dir.to_string_lossy().into_owned();
@@ -615,14 +615,14 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     });
     let sshd_handle = sshd_rx.await.unwrap();
 
-    // 2. 启动 bastion-gateway 应用
+    // 2. 启动 sshward 应用
     let tmp = TempDir::new().unwrap();
     let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
     let mut bastion_config =
-        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
     bastion_config.server.listen_addr = "127.0.0.1:0".into();
     bastion_config.server.trusted_proxies = vec![];
-    bastion_config.storage.sqlite_path = tmp.path().join("bastion.db").to_string_lossy().into();
+    bastion_config.storage.sqlite_path = tmp.path().join("sshward.db").to_string_lossy().into();
     bastion_config.audit.storage_dir = tmp.path().join("recordings").to_string_lossy().into();
 
     let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
@@ -825,7 +825,7 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
         {
             observed_output.extend_from_slice(&b);
             let s = String::from_utf8_lossy(&observed_output);
-            if s.contains("echo hello") && s.contains("[BASTION BLOCKED]") {
+            if s.contains("echo hello") && s.contains("[SSHWARD BLOCKED]") {
                 break;
             }
         }
@@ -836,7 +836,7 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
         "normal command should echo from mock sshd: {output_str}"
     );
     assert!(
-        output_str.contains("[BASTION BLOCKED]"),
+        output_str.contains("[SSHWARD BLOCKED]"),
         "dangerous command must be blocked: {output_str}"
     );
 

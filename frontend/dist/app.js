@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 
 function loadSavedHistory() {
   try {
-    const raw = JSON.parse(localStorage.getItem("bastion_cmd_history") || "[]");
+    const raw = JSON.parse(localStorage.getItem("sshward_cmd_history") || "[]");
     return Array.isArray(raw) ? raw.filter((x) => typeof x === "string").slice(0, 200) : [];
   } catch (_) {
     return [];
@@ -21,14 +21,14 @@ function saveCommandHistory(cmd) {
   if (!clean) return;
   state.cmdHistory = [clean, ...state.cmdHistory.filter((x) => x !== clean)].slice(0, 200);
   try {
-    localStorage.setItem("bastion_cmd_history", JSON.stringify(state.cmdHistory));
+    localStorage.setItem("sshward_cmd_history", JSON.stringify(state.cmdHistory));
   } catch (_) {}
 }
 
 const state = {
-  token: localStorage.getItem("bastion_token") || "",
-  themeMode: localStorage.getItem("bastion_theme") || "dark",
-  themeAccent: localStorage.getItem("bastion_accent") || "cyan",
+  token: localStorage.getItem("sshward_token") || "",
+  themeMode: localStorage.getItem("sshward_theme") || "dark",
+  themeAccent: localStorage.getItem("sshward_accent") || "cyan",
   currentUser: null,
   currentView: "workbench",
   sidebarHidden: false,
@@ -94,8 +94,8 @@ function applyTheme(mode, accent) {
   document.documentElement.dataset.theme = validMode;
   document.documentElement.dataset.accent = validAccent;
   try {
-    localStorage.setItem("bastion_theme", validMode);
-    localStorage.setItem("bastion_accent", validAccent);
+    localStorage.setItem("sshward_theme", validMode);
+    localStorage.setItem("sshward_accent", validAccent);
   } catch (_) {}
   document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
     btn.classList.toggle("btn-toggle-active", btn.dataset.themeMode === validMode);
@@ -117,7 +117,7 @@ function showToast(msg, variant = "info") {
 function forceLogout(reason) {
   state.token = "";
   state.currentUser = null;
-  localStorage.removeItem("bastion_token");
+  localStorage.removeItem("sshward_token");
   for (const rt of state.terminals.values()) {
     try { rt.ws?.close(); } catch (_) {}
   }
@@ -506,7 +506,7 @@ async function connectTerminalWs(assetId) {
   rt.lineBuf = "";
   rt.buffer.clear();
   rt.buffer.writeSystemLine(
-    `[Bastion] 正在为 ${asset.name} (${asset.host}:${asset.port}) 签发一次性 WebSocket Ticket...`,
+    `[SSHWard] 正在为 ${asset.name} (${asset.host}:${asset.port}) 签发一次性 WebSocket Ticket...`,
     "sys",
   );
   renderWorkbenchAll();
@@ -538,18 +538,18 @@ async function connectTerminalWs(assetId) {
           const msg = JSON.parse(ev.data);
           if (msg.type === "connected") {
             rt.sessionId = msg.session_id || "";
-            rt.buffer.writeSystemLine(`[Bastion] SSH 会话已就绪 (session_id=${rt.sessionId})`, "sys");
+            rt.buffer.writeSystemLine(`[SSHWard] SSH 会话已就绪 (session_id=${rt.sessionId})`, "sys");
             loadAssets().catch(() => {});
           } else if (msg.type === "kicked") {
             rt.lastErrorShown = true;
-            rt.buffer.writeSystemLine(`[BASTION KICKED] ${msg.reason || "Terminated by admin"}`, "err");
+            rt.buffer.writeSystemLine(`[SSHWARD KICKED] ${msg.reason || "Terminated by admin"}`, "err");
             showToast(`${asset.name} 会话已被管理员中断`, "danger");
           } else if (msg.type === "timeout") {
             rt.lastErrorShown = true;
-            rt.buffer.writeSystemLine(`[BASTION TIMEOUT] ${msg.reason || "Session idle timeout"}`, "warn");
+            rt.buffer.writeSystemLine(`[SSHWARD TIMEOUT] ${msg.reason || "Session idle timeout"}`, "warn");
           } else if (msg.type === "error") {
             rt.lastErrorShown = true;
-            rt.buffer.writeSystemLine(`[BASTION ERROR] ${msg.message || "Unknown error"}`, "err");
+            rt.buffer.writeSystemLine(`[SSHWARD ERROR] ${msg.message || "Unknown error"}`, "err");
             showToast(msg.message || "SSH 连接错误", "danger");
           }
         } catch (_) {
@@ -557,7 +557,7 @@ async function connectTerminalWs(assetId) {
         }
       } else {
         const chunk = decoder.decode(ev.data, { stream: true });
-        if (chunk.includes("[BASTION BLOCKED]")) {
+        if (chunk.includes("[SSHWARD BLOCKED]")) {
           rt.blockedCount += 1;
           rt.lineBuf = "";
           refreshSuggestions();
@@ -574,7 +574,7 @@ async function connectTerminalWs(assetId) {
     socket.onerror = () => {
       if (rt.ws !== socket) return;
       rt.lastErrorShown = true;
-      rt.buffer.writeSystemLine("[BASTION ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。", "err");
+      rt.buffer.writeSystemLine("[SSHWARD ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。", "err");
       if (state.activeTabAssetId === assetId) renderTerminalLiveOnly();
     };
 
@@ -585,7 +585,7 @@ async function connectTerminalWs(assetId) {
       const reasonSuffix = ev && (ev.code !== 1000 || ev.reason)
         ? ` (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`
         : "";
-      rt.buffer.writeSystemLine(`[Bastion] 终端 WebSocket 连接已关闭${reasonSuffix}。`, "warn");
+      rt.buffer.writeSystemLine(`[SSHWard] 终端 WebSocket 连接已关闭${reasonSuffix}。`, "warn");
       if (ev && ev.code === 1006 && !rt.lastErrorShown) {
         rt.buffer.writeSystemLine(
           "[提示] 若服务器拒绝认证，请确认凭证认证方式（Private Key / Password）与目标主机配置匹配。",
@@ -596,7 +596,7 @@ async function connectTerminalWs(assetId) {
     };
   } catch (err) {
     rt.status = "error";
-    rt.buffer.writeSystemLine(`[Bastion] 建连失败: ${err.message}`, "err");
+    rt.buffer.writeSystemLine(`[SSHWard] 建连失败: ${err.message}`, "err");
     showToast(`建连失败: ${err.message}`, "danger");
     renderWorkbenchAll();
   }
@@ -1171,7 +1171,7 @@ function parseCastJsonl(raw) {
           const [c, r] = payload.split("x").map(Number);
           events.push({ t, type: "r", cols: c || width, rows: r || height });
         } else if (kind === "o") {
-          if (payload.includes("[BASTION BLOCKED]")) blockedAt.push(t);
+          if (payload.includes("[SSHWARD BLOCKED]") || payload.includes("[BASTION BLOCKED]")) blockedAt.push(t);
           events.push({ t, type: "o", data: stripAnsiForDisplay(payload) });
         }
       }
@@ -1421,7 +1421,7 @@ function renderHopBuilder() {
             </div>
           </div>`;
       }).join("")
-    : `<div style="color:var(--text-muted); font-size:12px;">空跳板链（由 Bastion Gateway 直连）</div>`;
+    : `<div style="color:var(--text-muted); font-size:12px;">空跳板链（由 SSHWard 直连）</div>`;
 
   $("asset-hop-list").querySelectorAll("[data-hop-up]").forEach((b) => {
     b.onclick = () => {
@@ -1838,7 +1838,7 @@ function bindEvents() {
         }),
       });
       state.token = data.token;
-      localStorage.setItem("bastion_token", state.token);
+      localStorage.setItem("sshward_token", state.token);
       $("login-pass").value = "";
       $("login-totp").value = "";
       await enterConsole(data.user);

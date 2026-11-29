@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn utf8_decoder_handles_split_multibyte_chars() {
-        let text = "你好世界-Bastion";
+        let text = "你好世界-SSHWard";
         let bytes = text.as_bytes();
         let mut dec = StreamingUtf8Decoder::default();
         // 在第 2 个字节处强行切分中文 3 字节字符
@@ -496,7 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_expired_cast_files_removes_only_expired_cast() {
-        let dir = std::env::temp_dir().join(format!("bastion-purge-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("sshward-purge-test-{}", uuid::Uuid::new_v4()));
         assert_eq!(
             purge_expired_cast_files(&dir, Duration::from_secs(10))
                 .await

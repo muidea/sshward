@@ -2,23 +2,23 @@ mod service;
 
 use anyhow::Result;
 use bastion_core::config::BastionConfig;
-use bastion_gateway::{BuildOptions, build_application};
 use clap::{Args, Parser, Subcommand};
 use modorch::ShutdownOptions;
 use modorch::config::CompositionConfig;
+use sshward::{BuildOptions, build_application};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "bastion-gateway",
+    name = "sshward",
     version,
-    about = "Lightweight self-hosted Web SSH/SFTP Bastion Gateway"
+    about = "SSHWard — Lightweight self-hosted Web SSH/SFTP Bastion Gateway"
 )]
 struct Cli {
     #[arg(long, default_value = "config/application.toml")]
     app_config: PathBuf,
-    #[arg(long, default_value = "config/bastion.toml")]
+    #[arg(long, default_value = "config/sshward.toml")]
     config: PathBuf,
     #[arg(long, help = "Switch working directory before loading configs")]
     work_dir: Option<PathBuf>,
@@ -31,7 +31,7 @@ struct Cli {
     service: bool,
     #[arg(long, hide = true)]
     windows_service: bool,
-    #[arg(long, default_value = "BastionGateway")]
+    #[arg(long, default_value = "SSHWard")]
     service_name: String,
 
     #[command(subcommand)]
@@ -68,7 +68,7 @@ struct ServiceScopeArgs {
     user: bool,
     #[arg(
         long,
-        help = "Override service name (default: bastion-gateway on Linux, BastionGateway on Windows)"
+        help = "Override service name (default: sshward on Linux, SSHWard on Windows)"
     )]
     name: Option<String>,
 }
@@ -76,9 +76,9 @@ struct ServiceScopeArgs {
 fn default_service_name(custom: Option<String>) -> String {
     custom.unwrap_or_else(|| {
         if cfg!(windows) {
-            "BastionGateway".to_string()
+            "SSHWard".to_string()
         } else {
-            "bastion-gateway".to_string()
+            "sshward".to_string()
         }
     })
 }
@@ -112,7 +112,7 @@ fn run_gateway(
         if let Some(tx) = ready_tx {
             let _ = tx.send(());
         }
-        tracing::info!("bastion-gateway started and ready");
+        tracing::info!("sshward started and ready");
 
         match external_shutdown {
             Some(rx) => {
@@ -134,7 +134,7 @@ fn run_gateway(
                 timeout: grace_period,
             })
             .await?;
-        tracing::info!(?receipt, "bastion-gateway stopped");
+        tracing::info!(?receipt, "sshward stopped");
         Ok(())
     })
 }

@@ -1,12 +1,12 @@
 param(
-  [string]$ServiceName = "BastionGateway",
+  [string]$ServiceName = "SSHWard",
   [string]$WorkDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
   [string]$BinaryPath = ""
 )
 
 if (-not $BinaryPath) {
-  $ReleaseBin = Join-Path $WorkDir "bastion-gateway.exe"
-  $CargoBin = Join-Path $WorkDir "target\release\bastion-gateway.exe"
+  $ReleaseBin = Join-Path $WorkDir "sshward.exe"
+  $CargoBin = Join-Path $WorkDir "target\release\sshward.exe"
   if (Test-Path $ReleaseBin) {
     $BinaryPath = $ReleaseBin
   } else {

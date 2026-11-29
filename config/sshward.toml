@@ -1,13 +1,13 @@
 [server]
 # 默认仅监听本地回环，通过 Nginx / Caddy / Traefik 反代终结 TLS
 listen_addr = "127.0.0.1:8080"
-jwt_secret_env = "BASTION_JWT_SECRET"
-master_key_env = "BASTION_VAULT_MASTER_KEY"
+jwt_secret_env = "SSHWARD_JWT_SECRET"
+master_key_env = "SSHWARD_VAULT_MASTER_KEY"
 session_idle_timeout_sec = 1800
 ws_ticket_ttl_sec = 30
 
 [storage]
-sqlite_path = "./data/bastion.db"
+sqlite_path = "./data/sshward.db"
 max_connections = 16
 busy_timeout_ms = 5000
 

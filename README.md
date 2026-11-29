@@ -1,4 +1,4 @@
-# Bastion Gateway
+# SSHWard
 
 基于 **Rust（Edition 2024）**、**[`modorch-rs`](https://github.com/muidea/modorch-rs)（0.0.3）** 与**嵌入式 SQLite（WAL）** 构建的轻量级自托管跳板机（Web SSH / SFTP 网关，内置 Web 管理台）。
 
@@ -7,7 +7,7 @@
 | 文档 | 适用场景 |
 | --- | --- |
 | **[安装与部署指南](deploy/README.md)** | 预编译包下载校验、Linux `systemd` / Windows 原生服务注册、Nginx/Caddy HTTPS 反代、备份升级与排障 |
-| **[配置参考手册](docs/configuration.md)** | CLI 参数、环境变量、`config/bastion.toml` 与 `config/application.toml` 全字段默认值与典型场景模板 |
+| **[配置参考手册](docs/configuration.md)** | CLI 参数、环境变量、`config/sshward.toml` 与 `config/application.toml` 全字段默认值与典型场景模板 |
 | **[架构与微内核设计](docs/modorch_rs.md)** | 基于 `modorch-rs` 的组件契约、`ServiceHandle` 生命周期、信封加密与异步流控设计 |
 
 ## 核心特性
@@ -28,15 +28,15 @@
 ```bash
 # 1. 校验并解压
 sha256sum -c SHA256SUMS.txt --ignore-missing
-mkdir -p bastion-gateway && tar -xzf bastion-gateway-v0.1.0-linux-x86_64.tar.gz --strip-components=1 -C bastion-gateway
-cd bastion-gateway
+mkdir -p sshward && tar -xzf sshward-v0.1.0-linux-x86_64.tar.gz --strip-components=1 -C sshward
+cd sshward
 
 # 2. 初始化密钥文件（请替换为随机 32 字节以上密钥，并 chmod 600 data/secrets.env）
 mkdir -p data
 cp deploy/secrets.env.example data/secrets.env
 
 # 3. 启动（或按 deploy/README.md 注册为 systemd / Windows 服务）
-./bastion-gateway --work-dir "$(pwd)" --env-file "$(pwd)/data/secrets.env"
+./sshward --work-dir "$(pwd)" --env-file "$(pwd)/data/secrets.env"
 ```
 
 ### 方式二：从源码编译与运行
@@ -54,12 +54,12 @@ cargo build --release --locked
 mkdir -p data
 cp deploy/secrets.env.example data/secrets.env
 chmod 600 data/secrets.env
-# 编辑 data/secrets.env 设置真实 BASTION_JWT_SECRET 与 BASTION_VAULT_MASTER_KEY
+# 编辑 data/secrets.env 设置真实 SSHWARD_JWT_SECRET 与 SSHWARD_VAULT_MASTER_KEY
 
-./target/release/bastion-gateway --work-dir "$(pwd)" --env-file "$(pwd)/data/secrets.env" --app-config config/application.toml --config config/bastion.toml
+./target/release/sshward --work-dir "$(pwd)" --env-file "$(pwd)/data/secrets.env" --app-config config/application.toml --config config/sshward.toml
 ```
 
-默认监听 `127.0.0.1:8080`（健康检查 `GET /healthz`；首次空库若未设置 `BASTION_INIT_ADMIN_*` 将初始化默认账号 `admin` / `Admin@123456`，登录后请立即修改）。
+默认监听 `127.0.0.1:8080`（健康检查 `GET /healthz`；首次空库若未设置 `SSHWARD_INIT_ADMIN_*` 将初始化默认账号 `admin` / `Admin@123456`，登录后请立即修改）。
 
 ## 开发验证命令
 

@@ -114,13 +114,13 @@ pub struct CompiledCommandRule {
 impl BastionConfig {
     pub fn load_from_file(path: impl AsRef<Path>) -> BastionResult<Self> {
         let content = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| BastionError::Config(format!("failed to read bastion config: {e}")))?;
+            .map_err(|e| BastionError::Config(format!("failed to read sshward config: {e}")))?;
         Self::parse_str(&content)
     }
 
     pub fn parse_str(content: &str) -> BastionResult<Self> {
         let cfg: Self = toml::from_str(content)
-            .map_err(|e| BastionError::Config(format!("invalid bastion.toml: {e}")))?;
+            .map_err(|e| BastionError::Config(format!("invalid sshward.toml: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }

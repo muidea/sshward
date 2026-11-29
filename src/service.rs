@@ -135,7 +135,7 @@ pub fn render_systemd_unit(paths: &ServicePaths) -> String {
 
     format!(
         "[Unit]\n\
-         Description=Bastion Gateway (Web SSH/SFTP Bastion)\n\
+         Description=SSHWard (Web SSH/SFTP Bastion Gateway)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
@@ -231,7 +231,7 @@ pub fn install_service(paths: &ServicePaths) -> Result<()> {
                 "start=",
                 "auto",
                 "DisplayName=",
-                "Bastion Gateway Service",
+                "SSHWard Service",
             ])
             .status()
             .context("failed to invoke sc.exe create")?;
@@ -242,7 +242,7 @@ pub fn install_service(paths: &ServicePaths) -> Result<()> {
             .args([
                 "description",
                 &paths.service_name,
-                "Lightweight self-hosted Web SSH/SFTP Bastion Gateway",
+                "SSHWard — Lightweight self-hosted Web SSH/SFTP Bastion Gateway",
             ])
             .status();
         let _ = Command::new("sc.exe")
@@ -536,29 +536,29 @@ mod tests {
         assert_eq!(parse_env_line(""), None);
         assert_eq!(parse_env_line("  # comment"), None);
         assert_eq!(
-            parse_env_line("export BASTION_JWT_SECRET=\"abc123\""),
-            Some(("BASTION_JWT_SECRET".into(), "abc123".into()))
+            parse_env_line("export SSHWARD_JWT_SECRET=\"abc123\""),
+            Some(("SSHWARD_JWT_SECRET".into(), "abc123".into()))
         );
         assert_eq!(
-            parse_env_line("BASTION_VAULT_MASTER_KEY='xyz789'"),
-            Some(("BASTION_VAULT_MASTER_KEY".into(), "xyz789".into()))
+            parse_env_line("SSHWARD_VAULT_MASTER_KEY='xyz789'"),
+            Some(("SSHWARD_VAULT_MASTER_KEY".into(), "xyz789".into()))
         );
     }
 
     #[test]
     fn render_systemd_unit_contains_notify_and_env() {
         let unit = render_systemd_unit(&ServicePaths {
-            service_name: "bastion-gateway".into(),
-            exe_path: PathBuf::from("/opt/bastion/bastion-gateway"),
-            work_dir: PathBuf::from("/opt/bastion"),
+            service_name: "sshward".into(),
+            exe_path: PathBuf::from("/opt/sshward/sshward"),
+            work_dir: PathBuf::from("/opt/sshward"),
             app_config: PathBuf::from("config/application.toml"),
-            config: PathBuf::from("config/bastion.toml"),
-            env_file: Some(PathBuf::from("/opt/bastion/data/secrets.env")),
+            config: PathBuf::from("config/sshward.toml"),
+            env_file: Some(PathBuf::from("/opt/sshward/data/secrets.env")),
             user_scope: false,
         });
         assert!(unit.contains("Type=notify"));
         assert!(unit.contains("KillSignal=SIGTERM"));
-        assert!(unit.contains("EnvironmentFile=/opt/bastion/data/secrets.env"));
-        assert!(unit.contains("ExecStart=/opt/bastion/bastion-gateway --service"));
+        assert!(unit.contains("EnvironmentFile=/opt/sshward/data/secrets.env"));
+        assert!(unit.contains("ExecStart=/opt/sshward/sshward --service"));
     }
 }

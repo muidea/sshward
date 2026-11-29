@@ -14,10 +14,10 @@ for arg in "$@"; do
 done
 
 if [[ -z "$BIN_PATH" ]]; then
-  if [[ -x "$APP_DIR/bastion-gateway" ]]; then
-    BIN_PATH="$APP_DIR/bastion-gateway"
+  if [[ -x "$APP_DIR/sshward" ]]; then
+    BIN_PATH="$APP_DIR/sshward"
   else
-    BIN_PATH="$APP_DIR/target/release/bastion-gateway"
+    BIN_PATH="$APP_DIR/target/release/sshward"
   fi
 fi
 

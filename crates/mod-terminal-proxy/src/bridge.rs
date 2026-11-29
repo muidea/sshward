@@ -190,7 +190,7 @@ pub async fn run_ws_terminal_session(
                                     let _ = ssh_chan.data(&forward_prefix[..]).await;
                                 }
                                 let warn_msg = format!(
-                                    "\r\n\x1b[31m[BASTION BLOCKED] rule={rule_name}: {command}\x1b[0m\r\n"
+                                    "\r\n\x1b[31m[SSHWARD BLOCKED] rule={rule_name}: {command}\x1b[0m\r\n"
                                 );
                                 let _ = ws_tx.send(Message::Binary(warn_msg.into_bytes().into())).await;
                                 let _ = event_hub.publish(

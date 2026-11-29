@@ -1,12 +1,12 @@
 param(
-  [string]$ServiceName = "BastionGateway",
+  [string]$ServiceName = "SSHWard",
   [string]$WorkDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
   [string]$BinaryPath = ""
 )
 
 if (-not $BinaryPath) {
-  $ReleaseBin = Join-Path $WorkDir "bastion-gateway.exe"
-  $CargoBin = Join-Path $WorkDir "target\release\bastion-gateway.exe"
+  $ReleaseBin = Join-Path $WorkDir "sshward.exe"
+  $CargoBin = Join-Path $WorkDir "target\release\sshward.exe"
   if (Test-Path $ReleaseBin) {
     $BinaryPath = $ReleaseBin
   } else {
@@ -19,7 +19,7 @@ if (-not (Test-Path $BinaryPath)) {
 
 $EnvFile = Join-Path $WorkDir "data\secrets.env"
 if (-not (Test-Path $EnvFile)) {
-  throw "Missing secrets file: $EnvFile. Copy deploy\secrets.env.example to data\secrets.env and set BASTION_JWT_SECRET / BASTION_VAULT_MASTER_KEY first."
+  throw "Missing secrets file: $EnvFile. Copy deploy\secrets.env.example to data\secrets.env and set SSHWARD_JWT_SECRET / SSHWARD_VAULT_MASTER_KEY first."
 }
 
 & $BinaryPath --work-dir $WorkDir --env-file $EnvFile service install --name $ServiceName

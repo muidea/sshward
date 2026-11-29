@@ -152,35 +152,35 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            bin: bastion-gateway
+            bin: sshward
             cross: false
             smoke_test: true
           - asset_suffix: linux-aarch64
             os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-            bin: bastion-gateway
+            bin: sshward
             cross: true
             smoke_test: false
           - asset_suffix: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-            bin: bastion-gateway.exe
+            bin: sshward.exe
             cross: false
             smoke_test: true
           - asset_suffix: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-            bin: bastion-gateway
+            bin: sshward
             cross: false
             smoke_test: true
           - asset_suffix: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
-            bin: bastion-gateway
+            bin: sshward
             cross: false
             smoke_test: false
     steps:
@@ -230,11 +230,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BUNDLE="bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
+          BUNDLE="sshward-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
           mkdir -p "dist-artifacts/${BUNDLE}/config" "dist-artifacts/${BUNDLE}/docs"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist-artifacts/${BUNDLE}/"
           chmod +x "dist-artifacts/${BUNDLE}/${{ matrix.bin }}"
-          cp config/application.toml config/bastion.toml "dist-artifacts/${BUNDLE}/config/"
+          cp config/application.toml config/sshward.toml "dist-artifacts/${BUNDLE}/config/"
           cp docs/configuration.md "dist-artifacts/${BUNDLE}/docs/"
           cp -r deploy "dist-artifacts/${BUNDLE}/deploy"
           cp README.md LICENSE "dist-artifacts/${BUNDLE}/"
@@ -254,12 +254,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $bundle = "bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
+          $bundle = "sshward-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
           $stage = Join-Path "dist-artifacts" $bundle
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "config") | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" $stage
-          Copy-Item "config\application.toml", "config\bastion.toml" (Join-Path $stage "config")
+          Copy-Item "config\application.toml", "config\sshward.toml" (Join-Path $stage "config")
           Copy-Item "docs\configuration.md" (Join-Path $stage "docs")
           Copy-Item "deploy" (Join-Path $stage "deploy") -Recurse
           Copy-Item "README.md", "LICENSE" $stage
@@ -273,7 +273,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bastion-gateway-${{ matrix.asset_suffix }}
+          name: sshward-${{ matrix.asset_suffix }}
           path: dist-artifacts/*
           if-no-files-found: error
 
@@ -302,17 +302,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
-          name: Bastion Gateway ${{ needs.verify.outputs.tag }}
+          name: SSHWard ${{ needs.verify.outputs.tag }}
           prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: release-assets/*
           body: |
-            ## Bastion Gateway ${{ needs.verify.outputs.tag }}
+            ## SSHWard ${{ needs.verify.outputs.tag }}
 
             Lightweight self-hosted Web SSH / SFTP Bastion Gateway with embedded console UI, envelope-encrypted credential vault, multi-hop ProxyJump, TOFU host key verification, and Asciicast v2 audit recording.
 
             ### Included Artifacts
-            - `linux-x86_64` / `linux-aarch64` (`.tar.gz` — includes `config/`, hardened `deploy/linux/bastion-gateway.service`, and `install-service.sh`)
+            - `linux-x86_64` / `linux-aarch64` (`.tar.gz` — includes `config/`, hardened `deploy/linux/sshward.service`, and `install-service.sh`)
             - `windows-x86_64` (`.zip` — includes `config/`, `deploy/windows/install-service.ps1`, and native Windows Service support)
             - `macos-aarch64` / `macos-x86_64` (`.tar.gz`)
             - `SHA256SUMS.txt` (SHA-256 checksums for all release archives)
@@ -320,5 +320,5 @@ jobs:
             ### Quick Verification
             ```bash
             sha256sum -c SHA256SUMS.txt --ignore-missing
-            ./bastion-gateway --version
+            ./sshward --version
             ```

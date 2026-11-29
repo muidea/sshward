@@ -307,38 +307,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bastion-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bastion-core",
- "clap",
- "futures",
- "mod-audit-recorder",
- "mod-auth-vault",
- "mod-config-store",
- "mod-http-ingress",
- "mod-session-registry",
- "mod-sftp-gateway",
- "mod-sqlite-store",
- "mod-ssh-router",
- "mod-terminal-proxy",
- "modorch",
- "rand 0.10.4",
- "reqwest",
- "russh",
- "serde_json",
- "sqlx",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "bcrypt-pbkdf"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3377,6 +3345,38 @@ dependencies = [
  "ssh-cipher",
  "ssh-encoding",
  "zeroize",
+]
+
+[[package]]
+name = "sshward"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bastion-core",
+ "clap",
+ "futures",
+ "mod-audit-recorder",
+ "mod-auth-vault",
+ "mod-config-store",
+ "mod-http-ingress",
+ "mod-session-registry",
+ "mod-sftp-gateway",
+ "mod-sqlite-store",
+ "mod-ssh-router",
+ "mod-terminal-proxy",
+ "modorch",
+ "rand 0.10.4",
+ "reqwest",
+ "russh",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

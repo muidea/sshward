@@ -138,7 +138,7 @@ fn build_totp(secret_bytes: Vec<u8>, account_name: &str) -> BastionResult<Totp> 
         .with_skew(1)
         .with_step_duration(30)
         .with_secret(secret_bytes)
-        .with_issuer(Some("BastionGateway".to_string()))
+        .with_issuer(Some("SSHWard".to_string()))
         .with_account_name(account_name.to_string())
         .build()
         .map_err(|e| BastionError::Crypto(format!("totp build error: {e}")))
@@ -959,7 +959,7 @@ impl Lifecycle for AuthVaultInitiator {
                         env = %server_cfg.master_key_env,
                         "allow_insecure_dev_defaults=true; using development master key fallback"
                     );
-                    "bastion-dev-insecure-master-key-change-me".into()
+                    "sshward-dev-insecure-master-key-change-me".into()
                 }
                 _ => {
                     return Err(FrameworkError::InvalidConfig(format!(
@@ -978,7 +978,7 @@ impl Lifecycle for AuthVaultInitiator {
                         env = %server_cfg.jwt_secret_env,
                         "allow_insecure_dev_defaults=true; using development jwt secret fallback"
                     );
-                    "bastion-dev-insecure-jwt-secret-change-me".into()
+                    "sshward-dev-insecure-jwt-secret-change-me".into()
                 }
                 _ => {
                     return Err(FrameworkError::InvalidConfig(format!(
@@ -1042,8 +1042,8 @@ impl Lifecycle for AuthVaultInitiator {
         };
         if user_count == 0 {
             let init_user =
-                std::env::var("BASTION_INIT_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-            let init_pass = std::env::var("BASTION_INIT_ADMIN_PASSWORD")
+                std::env::var("SSHWARD_INIT_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+            let init_pass = std::env::var("SSHWARD_INIT_ADMIN_PASSWORD")
                 .unwrap_or_else(|_| "Admin@123456".into());
             let pw_hash = ctx
                 .tasks
