@@ -1,0 +1,18 @@
+[package]
+name = "mod-sqlite-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bastion-core.workspace = true
+chrono.workspace = true
+modorch.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

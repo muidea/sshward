@@ -1,0 +1,27 @@
+[package]
+name = "mod-auth-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+base32.workspace = true
+bastion-core.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+jsonwebtoken.workspace = true
+modorch.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+totp-rs.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

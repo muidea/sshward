@@ -1,0 +1,22 @@
+[package]
+name = "mod-terminal-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bastion-core.workspace = true
+chrono.workspace = true
+futures.workspace = true
+modorch.workspace = true
+russh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

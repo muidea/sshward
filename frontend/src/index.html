@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bastion Gateway — SSH 堡垒机</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <section id="login-view" class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="32" height="32" fill="none">
+            <rect width="64" height="64" rx="16" fill="#0b1324"/>
+            <path d="M32 9L51 16.5V31.5C51 43.2 42.9 51.9 32 55.5C21.1 51.9 13 43.2 13 31.5V16.5L32 9Z" fill="#0f1b33" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/>
+            <path d="M23 26L30 32L23 38" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M33 38H42" stroke="#10b981" stroke-width="3.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title" style="font-size:16px;">Bastion Gateway</div>
+          <div class="brand-sub">SSH 零信任堡垒机 · modorch-rs 0.0.3</div>
+        </div>
+      </div>
+
+      <form id="login-form" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="form-group">
+          <label class="form-label">用户名</label>
+          <input type="text" id="login-user" autocomplete="username" required placeholder="例如 admin" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">密码</label>
+          <input type="password" id="login-pass" autocomplete="current-password" required placeholder="输入登录密码" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">TOTP 动态码（如账号已启用 2FA）</label>
+          <input type="text" id="login-totp" class="mono" maxlength="6" placeholder="6 位数字（可选）" />
+        </div>
+        <button type="submit" class="btn btn-primary" id="btn-login-submit">验证并登录</button>
+      </form>
+      <div id="login-error" class="error-text"></div>
+    </div>
+  </section>
+
+  <!-- Main Console App Shell -->
+  <div id="console-view" class="app-shell hidden">
+    <!-- Left Navigation -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="32" height="32" fill="none">
+              <rect width="64" height="64" rx="16" fill="#0b1324"/>
+              <path d="M32 9L51 16.5V31.5C51 43.2 42.9 51.9 32 55.5C21.1 51.9 13 43.2 13 31.5V16.5L32 9Z" fill="#0f1b33" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/>
+              <path d="M23 26L30 32L23 38" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M33 38H42" stroke="#10b981" stroke-width="3.5" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title">Bastion Gateway</div>
+            <div class="brand-sub">SSH 堡垒机</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="nav-scroll">
+        <div class="nav-section-title">工作台</div>
+        <button class="nav-item active" data-view="workbench">
+          <span class="nav-icon">⌘</span>
+          <span class="nav-label">终端工作台</span>
+          <span class="nav-badge" id="badge-tabs">0</span>
+        </button>
+
+        <div class="nav-section-title admin-only">审计监控</div>
+        <button class="nav-item admin-only" data-view="sessions" data-admin="1">
+          <span class="nav-icon">◉</span>
+          <span class="nav-label">在线会话</span>
+          <span class="nav-badge live" id="badge-sessions">0</span>
+        </button>
+        <button class="nav-item admin-only" data-view="audits" data-admin="1">
+          <span class="nav-icon">▶</span>
+          <span class="nav-label">审计录像</span>
+          <span class="nav-badge" id="badge-events">0</span>
+        </button>
+
+        <div class="nav-section-title admin-only">系统管理</div>
+        <button class="nav-item admin-only" data-view="assets" data-admin="1">
+          <span class="nav-icon">◫</span>
+          <span class="nav-label">资产管理</span>
+          <span class="nav-badge" id="badge-assets">0</span>
+        </button>
+        <button class="nav-item admin-only" data-view="vault" data-admin="1">
+          <span class="nav-icon">🔑</span>
+          <span class="nav-label">凭证管理</span>
+          <span class="nav-badge" id="badge-creds">0</span>
+        </button>
+        <button class="nav-item admin-only" data-view="users" data-admin="1">
+          <span class="nav-icon">◈</span>
+          <span class="nav-label">用户权限</span>
+        </button>
+        <button class="nav-item admin-only" data-view="rules" data-admin="1">
+          <span class="nav-icon">🛡</span>
+          <span class="nav-label">安全规则</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="avatar" id="sidebar-avatar">AD</div>
+          <div class="sidebar-footer-detail" style="flex:1; min-width:0;">
+            <div style="font-weight:700; font-size:12.5px;" id="sidebar-username">-</div>
+            <div style="font-size:11px; color:var(--green);" id="sidebar-role-text">-</div>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+          <button class="btn btn-sm" id="btn-change-password">修改密码</button>
+          <button class="btn btn-sm" id="btn-logout">退出登录</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-sm" id="btn-topbar-sidebar" title="展开/折叠左侧导航栏 (Ctrl+\)">☰ 收起导航</button>
+          <div class="view-heading">
+            <div class="view-title" id="topbar-title">终端工作台</div>
+            <div class="view-subtitle" id="topbar-subtitle">点击资产即可建立 WebSocket 终端，SFTP 自动绑定当前活动标签页</div>
+          </div>
+        </div>
+
+        <div class="topbar-actions" style="position:relative;">
+          <button class="cmdk-trigger" id="btn-open-cmdk" title="快速搜索并连接资产">
+            <span>🔍 快速连接资产...</span>
+            <span class="kbd">⌘K / Ctrl+K</span>
+          </button>
+          <button class="btn btn-sm" id="btn-theme-menu" title="切换深浅主题与强调色">🎨 主题</button>
+          <button class="btn btn-sm" id="btn-refresh-view" title="刷新当前页面数据">↻ 刷新</button>
+
+          <div class="theme-popover hidden" id="theme-popover">
+            <div style="font-size:11.5px; font-weight:700; color:var(--text-secondary);">界面外观</div>
+            <div class="theme-mode-row">
+              <button type="button" class="btn btn-sm" data-theme-mode="dark">🌙 深色</button>
+              <button type="button" class="btn btn-sm" data-theme-mode="light">☀️ 浅色</button>
+            </div>
+            <div style="font-size:11.5px; font-weight:700; color:var(--text-secondary); margin-top:4px;">强调色</div>
+            <div class="swatch-grid">
+              <button type="button" class="swatch-btn" data-theme-accent="cyan"><span class="swatch-dot" style="background:#38bdf8;"></span>科技蓝</button>
+              <button type="button" class="swatch-btn" data-theme-accent="emerald"><span class="swatch-dot" style="background:#10b981;"></span>运维绿</button>
+              <button type="button" class="swatch-btn" data-theme-accent="violet"><span class="swatch-dot" style="background:#a855f7;"></span>极光紫</button>
+              <button type="button" class="swatch-btn" data-theme-accent="amber"><span class="swatch-dot" style="background:#f59e0b;"></span>琥珀金</button>
+              <button type="button" class="swatch-btn" data-theme-accent="rose"><span class="swatch-dot" style="background:#f43f5e;"></span>珊瑚红</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="content-host">
+        <!-- View 1 & 2: Workbench -->
+        <section class="view-pane workbench-pane active" id="view-workbench">
+          <div class="wb-asset-rail" id="wb-asset-rail">
+            <div class="wb-rail-top">
+              <input type="text" id="wb-asset-search" placeholder="筛选资产名称 / Host / 标签..." />
+              <div class="tag-row" id="wb-tag-filters"></div>
+            </div>
+            <div class="wb-asset-list" id="wb-asset-list"></div>
+          </div>
+
+          <div class="wb-center">
+            <div class="wb-tabs-bar" id="wb-tabs-bar"></div>
+
+            <div class="wb-context-bar" id="wb-context-bar">
+              <div class="jump-chain" id="wb-jump-chain"></div>
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="pill" id="wb-conn-badge">未连接</span>
+                <span class="pill" id="wb-tofu-badge">TOFU</span>
+                <span class="pill" id="wb-tui-badge">TUI 旁路: 待机</span>
+                <span class="pill pill-red" id="wb-blocked-badge">已阻断 0 次</span>
+                <button class="btn btn-sm" id="btn-term-copy" title="复制终端选中内容（无选中时复制全部） Ctrl+Shift+C">📋 复制</button>
+                <button class="btn btn-sm" id="btn-term-paste" title="从剪贴板粘贴到终端 Ctrl+Shift+V">📥 粘贴</button>
+                <button class="btn btn-sm" id="btn-term-ctrlc" title="发送 Ctrl+C (\x03)">^C</button>
+                <button class="btn btn-sm btn-toggle-active" id="btn-toggle-suggest" title="开启/关闭命令输入联想 (Tab/→ 补全)">✨ 联想: 开</button>
+                <button class="btn btn-sm" id="btn-term-reconnect" title="重新连接当前标签页">重连</button>
+                <button class="btn btn-sm btn-danger" id="btn-term-disconnect" title="断开当前终端">断开</button>
+                <button class="btn btn-sm btn-toggle-active" id="btn-toggle-asset-rail" title="显示/隐藏左侧资产列表">☰ 资产列表</button>
+                <button class="btn btn-sm btn-toggle-active" id="btn-auto-collapse" title="终端输入聚焦时自动折叠左侧导航与资产栏">⚡ 自动收起: 开</button>
+                <button class="btn btn-sm" id="btn-toggle-maximize" title="一键最大化/恢复终端视图 (Ctrl+\)">⛶ 最大化</button>
+                <button class="btn btn-sm" id="btn-toggle-sftp" disabled>📁 SFTP</button>
+              </div>
+            </div>
+
+            <div class="term-stage" id="term-stage">
+              <div class="term-output" id="term-output" tabindex="0">请选择左侧资产或按 ⌘K / Ctrl+K 建立 SSH 终端连接。</div>
+              <textarea id="term-ime-input" class="term-ime-input" aria-label="Terminal keyboard input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+              <div class="term-suggest-popup hidden" id="term-suggest-popup"></div>
+            </div>
+          </div>
+
+          <!-- Linked SFTP Drawer -->
+          <aside class="sftp-drawer" id="sftp-drawer">
+            <div class="sftp-header">
+              <div>
+                <div style="font-weight:700; font-size:13.5px;">SFTP 文件管理</div>
+                <div style="font-size:11.5px; color:var(--accent);" class="mono" id="sftp-bound-asset">未绑定资产</div>
+              </div>
+              <button class="btn btn-sm btn-icon" id="btn-close-sftp" title="收起抽屉">✕</button>
+            </div>
+            <div class="sftp-pathbar">
+              <div class="breadcrumb" id="sftp-breadcrumb"></div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input type="file" id="sftp-file-input" class="hidden" />
+                <button class="btn btn-sm" id="btn-sftp-refresh" title="刷新目录">↻</button>
+                <button class="btn btn-sm btn-primary" id="btn-sftp-upload">↑ 上传</button>
+              </div>
+            </div>
+            <div style="padding:7px 12px; display:flex; gap:6px; border-bottom:1px solid var(--border-subtle); background:var(--bg-rail);">
+              <input type="text" id="sftp-path-input" class="mono" value="/" placeholder="输入远端目录路径..." />
+              <button class="btn btn-sm" id="btn-sftp-go">前往</button>
+            </div>
+            <div class="sftp-list" id="sftp-list"></div>
+          </aside>
+        </section>
+
+        <!-- View 3: Live Sessions -->
+        <section class="view-pane" id="view-sessions">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">活跃 SSH 会话</div>
+              <div class="kpi-value" id="kpi-active-sessions">0</div>
+              <div class="kpi-hint">WebSocket Ticket 一次性鉴权</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">最近审计拦截总计</div>
+              <div class="kpi-value" style="color:var(--red);" id="kpi-blocked-total">0</div>
+              <div class="kpi-hint">CommandFilter 实时注入 \x03</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">活跃会话实时监控（1 秒更新持续时长）</div>
+              <span class="pill pill-green">● WebSocket 会话注册表</span>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Session ID</th>
+                    <th>用户</th>
+                    <th>目标资产 & ProxyJump 路径</th>
+                    <th>客户端 IP</th>
+                    <th>持续时长</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Audit & Replay -->
+        <section class="view-pane" id="view-audits">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+            <div class="subtabs">
+              <button class="subtab-btn active" data-audit-tab="player">Asciicast v2 录像回放</button>
+              <button class="subtab-btn" data-audit-tab="events">安全事件时间线 (<span id="events-count-inline">0</span>)</button>
+            </div>
+            <div style="font-size:12px; color:var(--text-secondary);">支持终端尺寸同步、倍速播放与阻断时间锚点跳转</div>
+          </div>
+
+          <div class="panel audit-policy-bar" id="audit-policy-panel">
+            <div class="audit-policy-summary">
+              <span class="panel-title">录像存储策略</span>
+              <span class="pill pill-green" id="audit-policy-status-pill">● 已启用 · 保留 90 天</span>
+            </div>
+            <div class="audit-policy-controls admin-only" id="audit-policy-controls">
+              <label class="switch-inline" for="audit-enabled-toggle">
+                <input type="checkbox" id="audit-enabled-toggle" checked />
+                <span>启用终端录像</span>
+              </label>
+              <div class="audit-retention-field">
+                <span style="font-size:12px; color:var(--text-secondary);">有效时间</span>
+                <input type="number" id="audit-retention-days" class="mono audit-days-input" min="0" max="3650" value="90" />
+                <span style="font-size:12px; color:var(--text-muted);">天 (0=永久)</span>
+              </div>
+              <div class="audit-preset-group">
+                <button type="button" class="btn btn-sm" data-retention-preset="7">7天</button>
+                <button type="button" class="btn btn-sm" data-retention-preset="30">30天</button>
+                <button type="button" class="btn btn-sm btn-toggle-active" data-retention-preset="90">90天</button>
+                <button type="button" class="btn btn-sm" data-retention-preset="0">永久</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-save-audit-settings">保存策略</button>
+            </div>
+          </div>
+
+          <div id="audit-player-panel" class="audit-split">
+            <div class="panel" style="display:flex; flex-direction:column;">
+              <div class="panel-header">
+                <div class="panel-title">会话录像列表</div>
+              </div>
+              <div style="padding:10px; display:flex; flex-direction:column; gap:8px; overflow-y:auto;" id="audit-record-list"></div>
+            </div>
+
+            <div class="panel" style="display:flex; flex-direction:column;">
+              <div class="panel-header">
+                <div>
+                  <div class="panel-title" id="player-title">Asciicast v2 播放器</div>
+                  <div style="font-size:11.5px; color:var(--text-muted);" id="player-meta">从左侧选择一条会话录像进行回放</div>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <span class="pill pill-accent mono" id="player-size-badge">-</span>
+                  <button class="btn btn-sm" id="btn-toggle-raw-cast">查看 .cast JSONL</button>
+                </div>
+              </div>
+              <div class="panel-body" style="display:flex; flex-direction:column; gap:10px;">
+                <div class="cast-screen" id="cast-screen">请选择一条录像记录加载 Asciicast v2 流...</div>
+                <pre class="cast-screen hidden" id="cast-raw-box" style="color:var(--accent);"></pre>
+
+                <div class="timeline-track" id="timeline-track">
+                  <input type="range" id="player-scrubber" min="0" max="1" step="0.1" value="0" />
+                </div>
+
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <button class="btn btn-sm btn-primary" id="btn-player-play">▶ 播放</button>
+                    <button class="btn btn-sm" id="btn-player-reset">↺ 重置</button>
+                    <span class="mono" style="font-size:12px;" id="player-time-label">0.0s / 0.0s</span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px;">
+                    <span style="font-size:12px; color:var(--text-muted);">倍速:</span>
+                    <button class="btn btn-sm speed-btn btn-toggle-active" data-speed="1">1x</button>
+                    <button class="btn btn-sm speed-btn" data-speed="2">2x</button>
+                    <button class="btn btn-sm speed-btn" data-speed="4">4x</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="audit-events-panel" class="panel hidden">
+            <div class="panel-header">
+              <div class="panel-title">安全审计事件流</div>
+              <select id="event-filter-type" style="width:230px;">
+                <option value="all">全部事件类型</option>
+                <option value="command_blocked">command_blocked (命令阻断)</option>
+                <option value="sftp_upload">sftp_upload (文件上传)</option>
+                <option value="sftp_download">sftp_download (文件下载)</option>
+                <option value="sftp_rm">sftp_rm (文件删除)</option>
+                <option value="sftp_rm_denied">sftp_rm_denied (敏感路径拦截)</option>
+                <option value="session_kicked">session_kicked (踢出会话)</option>
+                <option value="audit_settings_updated">audit_settings_updated (录像策略变更)</option>
+                <option value="hostkey_reset">hostkey_reset (重置指纹)</option>
+              </select>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>事件类型</th>
+                    <th>用户</th>
+                    <th>资产</th>
+                    <th>客户端 IP</th>
+                    <th>详情</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-events-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 5: Assets & ProxyJump Topology -->
+        <section class="view-pane" id="view-assets">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">SSH 资产与 ProxyJump 拓扑</div>
+                <div style="font-size:12px; color:var(--text-muted);">通过凭证下拉选择与可视化跳板链编排管理目标主机</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-new-asset">+ 新建资产</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>资产名称 / 标签</th>
+                    <th>连接地址</th>
+                    <th>绑定凭证</th>
+                    <th>ProxyJump 跳板链</th>
+                    <th>TOFU 主机指纹</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="assets-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 6: Credential Vault -->
+        <section class="view-pane" id="view-vault">
+          <div class="callout">
+            <strong>信封加密架构 (Envelope Encryption):</strong> 主密钥 KEK 仅驻留内存，每条凭证使用独立随机 DEK (AES-256-GCM) 加密私钥/口令；轮换更新后自动递增版本号并驱逐关联 SSH 连接池。
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">凭证保险库</div>
+              <button class="btn btn-primary btn-sm" id="btn-new-cred">+ 新增凭证</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>凭证名称</th>
+                    <th>认证方式</th>
+                    <th>SSH 用户名</th>
+                    <th>密钥/记录版本</th>
+                    <th>关联资产数</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="vault-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 7: Users & RBAC Matrix -->
+        <section class="view-pane" id="view-users">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">用户管理与 RBAC 资产授权矩阵</div>
+                <div style="font-size:12px; color:var(--text-muted);">禁用账号将使既有的 JWT 鉴权立即失效；资产授权采用可视化勾选矩阵</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-new-user">+ 新增用户</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>用户名</th>
+                    <th>角色</th>
+                    <th>TOTP 2FA</th>
+                    <th>账号启用</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 8: Guardrail Rules Sandbox -->
+        <section class="view-pane" id="view-rules">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">实时命令沙盒演练 (Dry-Run Tester)</div>
+                <div style="font-size:12px; color:var(--text-muted);">按 <span class="mono">; &amp;&amp; || |</span> 拆分子命令并匹配当前拦截规则</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-hot-reload-rules">↻ 保存并热更新 (rules/reloaded)</button>
+            </div>
+            <div class="panel-body" style="display:flex; flex-direction:column; gap:10px;">
+              <input type="text" id="sandbox-cmd-input" class="mono" value="echo ok && rm -rf /var/lib/postgresql" placeholder="输入待检测命令..." />
+              <div id="sandbox-result-box" class="callout"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">command_rules 高危拦截规则列表</div>
+              <button class="btn btn-sm" id="btn-add-rule">+ 添加规则</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>规则名称</th>
+                    <th>正则模式 (Regex)</th>
+                    <th>动作</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Backdrop -->
+  <div class="backdrop" id="backdrop"></div>
+
+  <!-- Quick Connect Command Palette -->
+  <div class="modal" id="modal-cmdk">
+    <div class="modal-header">
+      <span>快速连接资产 (Quick Connect)</span>
+      <span class="kbd">ESC 关闭</span>
+    </div>
+    <div class="modal-body">
+      <input type="text" id="cmdk-input" placeholder="输入资产名、Host 或标签..." />
+      <div id="cmdk-results" style="display:flex; flex-direction:column; gap:4px; max-height:280px; overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <!-- Generic Confirm / Alert Modal -->
+  <div class="modal" id="modal-confirm">
+    <div class="modal-header">
+      <span id="confirm-title">确认操作</span>
+      <button class="btn btn-sm btn-icon" data-close-modal="modal-confirm">✕</button>
+    </div>
+    <div class="modal-body" id="confirm-body"></div>
+    <div class="modal-footer" id="confirm-footer"></div>
+  </div>
+
+  <!-- Slide-over Drawer: Asset & ProxyJump Builder -->
+  <div class="slide-drawer" id="drawer-asset">
+    <div class="drawer-header">
+      <div style="font-weight:700; font-size:15px;" id="drawer-asset-title">配置资产与跳板链路</div>
+      <button class="btn btn-sm btn-icon" data-close-drawer="drawer-asset">✕</button>
+    </div>
+    <form class="drawer-body" id="form-asset">
+      <input type="hidden" id="asset-edit-id" />
+      <div class="form-group">
+        <label class="form-label">资产名称</label>
+        <input type="text" id="asset-name" required placeholder="例如 prod-db-01" />
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">主机地址 (Host)</label>
+          <input type="text" id="asset-host" class="mono" required placeholder="10.20.30.15" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">SSH 端口</label>
+          <input type="number" id="asset-port" class="mono" value="22" min="1" max="65535" required />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">标签 (逗号分隔)</label>
+        <input type="text" id="asset-tags" placeholder="prod,postgres" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">绑定保险库凭证</label>
+        <select id="asset-cred-select"></select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">ProxyJump 有序跳板链路</label>
+        <div style="display:flex; gap:8px;">
+          <select id="asset-add-hop-select"></select>
+          <button type="button" class="btn btn-sm" id="btn-add-hop">+ 添加跳板</button>
+        </div>
+        <div class="jump-builder-list" id="asset-hop-list"></div>
+      </div>
+    </form>
+    <div class="drawer-footer">
+      <button type="button" class="btn" data-close-drawer="drawer-asset">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-save-asset">保存资产配置</button>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer: Credential Vault -->
+  <div class="slide-drawer" id="drawer-cred">
+    <div class="drawer-header">
+      <div style="font-weight:700; font-size:15px;" id="drawer-cred-title">新增 / 轮换凭证</div>
+      <button class="btn btn-sm btn-icon" data-close-drawer="drawer-cred">✕</button>
+    </div>
+    <form class="drawer-body" id="form-cred">
+      <input type="hidden" id="cred-edit-id" />
+      <input type="hidden" id="cred-orig-kind" />
+      <div class="callout">密钥将在服务端使用独立随机 DEK (AES-256-GCM) 信封加密入库；编辑或切换类型后将递增版本号并驱逐旧 SSH 连接池。</div>
+      <div class="callout hidden" id="cred-kind-hint" style="border-color:rgba(245,158,11,0.45); background:var(--amber-soft); color:var(--amber);"></div>
+      <div class="form-group">
+        <label class="form-label">凭证名称</label>
+        <input type="text" id="cred-name" required placeholder="例如 prod-ed25519" />
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">认证方式</label>
+          <select id="cred-kind">
+            <option value="private_key">SSH Private Key (私钥公钥认证)</option>
+            <option value="password">Password (口令认证)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">SSH 登录用户名</label>
+          <input type="text" id="cred-username" class="mono" required placeholder="ops" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label" id="cred-secret-label">私钥 PEM 内容</label>
+        <textarea id="cred-secret" rows="5" class="mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY----- ..."></textarea>
+      </div>
+      <div class="form-group" id="cred-passphrase-group">
+        <label class="form-label">私钥 Passphrase（可选）</label>
+        <input type="password" id="cred-passphrase" placeholder="无口令保护则留空" />
+      </div>
+    </form>
+    <div class="drawer-footer">
+      <button type="button" class="btn" data-close-drawer="drawer-cred">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-save-cred">加密存入保险库</button>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer: User Asset Grants Matrix -->
+  <div class="slide-drawer" id="drawer-grants">
+    <div class="drawer-header">
+      <div>
+        <div style="font-weight:700; font-size:15px;">资产访问授权矩阵</div>
+        <div style="font-size:12px; color:var(--accent);" id="grants-user-subtitle">-</div>
+      </div>
+      <button class="btn btn-sm btn-icon" data-close-drawer="drawer-grants">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div style="display:flex; gap:8px; align-items:center;">
+        <input type="text" id="grants-search" placeholder="筛选资产..." />
+        <button type="button" class="btn btn-sm" id="btn-grants-select-all">全选登录</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>资产名称</th>
+            <th style="width:90px;">SSH 登录</th>
+            <th style="width:90px;">SFTP 文件</th>
+          </tr>
+        </thead>
+        <tbody id="grants-matrix-tbody"></tbody>
+      </table>
+    </div>
+    <div class="drawer-footer">
+      <button type="button" class="btn" data-close-drawer="drawer-grants">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-save-grants">保存授权矩阵</button>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer: New User -->
+  <div class="slide-drawer" id="drawer-new-user">
+    <div class="drawer-header">
+      <div style="font-weight:700; font-size:15px;">新增系统用户</div>
+      <button class="btn btn-sm btn-icon" data-close-drawer="drawer-new-user">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="form-group">
+        <label class="form-label">用户名</label>
+        <input type="text" id="new-user-name" placeholder="例如 sre-bob" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">初始密码（至少 6 位）</label>
+        <input type="password" id="new-user-pass" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">角色</label>
+        <select id="new-user-role">
+          <option value="operator">operator（仅操作已授权资产）</option>
+          <option value="admin">admin（全量治理与审计权限）</option>
+        </select>
+      </div>
+      <div style="display:flex; align-items:center; justify-content:space-between;">
+        <span class="form-label">启用 TOTP 两步验证</span>
+        <label class="switch">
+          <input type="checkbox" id="new-user-totp" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+    <div class="drawer-footer">
+      <button type="button" class="btn" data-close-drawer="drawer-new-user">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-save-new-user">创建用户</button>
+    </div>
+  </div>
+
+  <!-- Terminal Right-Click Context Menu -->
+  <div class="term-context-menu hidden" id="term-context-menu">
+    <button type="button" class="term-menu-item" id="ctx-term-copy-sel">
+      <span>复制选中内容</span>
+      <span class="kbd">Ctrl+Shift+C</span>
+    </button>
+    <button type="button" class="term-menu-item" id="ctx-term-copy-all">
+      <span>复制全部输出</span>
+    </button>
+    <button type="button" class="term-menu-item" id="ctx-term-paste">
+      <span>粘贴到终端</span>
+      <span class="kbd">Ctrl+Shift+V</span>
+    </button>
+    <div class="term-menu-sep"></div>
+    <button type="button" class="term-menu-item" id="ctx-term-clear">
+      <span>清空当前屏幕</span>
+    </button>
+  </div>
+
+  <!-- Terminal Multi-Line / Fallback Paste Modal -->
+  <div class="modal" id="modal-paste">
+    <div class="modal-header">
+      <span>粘贴到 Web 终端</span>
+      <span class="mono" style="font-size:11.5px; color:var(--text-secondary);" id="paste-modal-meta">0 行 · 0 字符</span>
+    </div>
+    <div class="modal-body">
+      <div class="callout">多行脚本或剪贴板确认窗口：发送前仍会经过后端 CommandFilter 逐段安全审计。</div>
+      <div class="form-group">
+        <label class="form-label">粘贴内容（可在发送前二次编辑）</label>
+        <textarea id="paste-modal-text" rows="8" class="mono" placeholder="按 Ctrl+V / ⌘V 粘贴单行或多行命令..."></textarea>
+      </div>
+      <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-secondary); cursor:pointer;">
+        <input type="checkbox" id="paste-append-enter" style="width:auto;" />
+        <span>发送末尾追加回车执行（\r）</span>
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn" data-close-modal="modal-paste">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-paste-send-pty">直接发送到终端</button>
+    </div>
+  </div>
+
+  <!-- Self-service Change Password Modal -->
+  <div class="modal" id="modal-password">
+    <div class="modal-header">
+      <span>修改当前账号密码</span>
+      <button class="btn btn-sm btn-icon" data-close-modal="modal-password">✕</button>
+    </div>
+    <form class="modal-body" id="form-password">
+      <div class="callout">新密码长度至少 6 位，修改完成后下次登录请使用新密码（当前会话仍保持有效）。</div>
+      <div class="form-group">
+        <label class="form-label">当前密码</label>
+        <input type="password" id="pwd-current" autocomplete="current-password" required placeholder="输入当前登录密码" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">新密码</label>
+        <input type="password" id="pwd-new" autocomplete="new-password" minlength="6" required placeholder="至少 6 位字符" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">确认新密码</label>
+        <input type="password" id="pwd-confirm" autocomplete="new-password" minlength="6" required placeholder="再次输入新密码" />
+      </div>
+      <div class="modal-footer" style="margin:6px -18px -18px;">
+        <button type="button" class="btn" data-close-modal="modal-password">取消</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-password">保存新密码</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+[application]
+name = "bastion-gateway"
+
+[initiators.config-store]
+enabled = true
+
+[initiators.sqlite-store]
+enabled = true
+
+[initiators.auth-vault]
+enabled = true
+
+[initiators.session-registry]
+enabled = true
+
+[initiators.ssh-router]
+enabled = true
+
+[initiators.sftp-gateway]
+enabled = true
+
+[modules.audit-recorder]
+enabled = true
+
+[modules.terminal-proxy]
+enabled = true
+
+[modules.http-ingress]
+enabled = true
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15

@@ -1,0 +1,532 @@
+export function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function emptyCell() {
+  return { ch: " ", style: "" };
+}
+
+function makeEmptyRow(cols) {
+  const row = new Array(cols);
+  for (let i = 0; i < cols; i += 1) row[i] = emptyCell();
+  return row;
+}
+
+export class MiniTerminalBuffer {
+  constructor(cols = 120, rows = 36) {
+    this.cols = Math.max(20, cols);
+    this.rows = Math.max(8, rows);
+    this.maxScrollback = 1500;
+    this.scrollback = [];
+    this.screen = this.#createScreen(this.rows, this.cols);
+    this.cursorRow = 0;
+    this.cursorCol = 0;
+    this.altScreen = false;
+    this.savedMain = null;
+
+    this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
+    this.parserState = "normal";
+    this.csiBuf = "";
+    this.oscEsc = false;
+  }
+
+  #createScreen(rows, cols) {
+    const scr = new Array(rows);
+    for (let r = 0; r < rows; r += 1) scr[r] = makeEmptyRow(cols);
+    return scr;
+  }
+
+  #styleClass() {
+    const parts = [];
+    if (this.sgr.fg) parts.push(`ansi-fg-${this.sgr.fg}`);
+    if (this.sgr.bg) parts.push(`ansi-bg-${this.sgr.bg}`);
+    if (this.sgr.bold) parts.push("ansi-bold");
+    if (this.sgr.dim) parts.push("ansi-dim");
+    if (this.sgr.inv) parts.push("ansi-inv");
+    return parts.join(" ");
+  }
+
+  clear() {
+    this.scrollback = [];
+    this.screen = this.#createScreen(this.rows, this.cols);
+    this.cursorRow = 0;
+    this.cursorCol = 0;
+    this.parserState = "normal";
+    this.csiBuf = "";
+  }
+
+  resize(newCols, newRows) {
+    const cols = Math.max(20, Math.floor(newCols));
+    const rows = Math.max(8, Math.floor(newRows));
+    if (cols === this.cols && rows === this.rows) return false;
+
+    const next = this.#createScreen(rows, cols);
+    const copyRows = Math.min(rows, this.rows);
+    const copyCols = Math.min(cols, this.cols);
+    for (let r = 0; r < copyRows; r += 1) {
+      for (let c = 0; c < copyCols; c += 1) {
+        next[r][c] = { ...this.screen[r][c] };
+      }
+    }
+    this.screen = next;
+    this.cols = cols;
+    this.rows = rows;
+    this.cursorRow = Math.min(this.cursorRow, rows - 1);
+    this.cursorCol = Math.min(this.cursorCol, cols - 1);
+    return true;
+  }
+
+  writeSystemLine(text, kind = "sys") {
+    const prefix = kind === "err" ? "\x1b[31m" : kind === "warn" ? "\x1b[33m" : "\x1b[36m";
+    this.feed(`${prefix}${text}\x1b[0m\r\n`);
+  }
+
+  #scrollUp() {
+    const top = this.screen.shift();
+    if (!this.altScreen && top) {
+      this.scrollback.push(top);
+      if (this.scrollback.length > this.maxScrollback) {
+        this.scrollback.splice(0, this.scrollback.length - this.maxScrollback);
+      }
+    }
+    this.screen.push(makeEmptyRow(this.cols));
+  }
+
+  #lineFeed() {
+    if (this.cursorRow + 1 >= this.rows) {
+      this.#scrollUp();
+    } else {
+      this.cursorRow += 1;
+    }
+  }
+
+  #putChar(ch) {
+    if (this.cursorCol >= this.cols) {
+      this.cursorCol = 0;
+      this.#lineFeed();
+    }
+    this.screen[this.cursorRow][this.cursorCol] = {
+      ch,
+      style: this.#styleClass(),
+    };
+    this.cursorCol += 1;
+  }
+
+  #enterAltScreen() {
+    if (this.altScreen) return;
+    this.savedMain = {
+      screen: this.screen,
+      cursorRow: this.cursorRow,
+      cursorCol: this.cursorCol,
+    };
+    this.altScreen = true;
+    this.screen = this.#createScreen(this.rows, this.cols);
+    this.cursorRow = 0;
+    this.cursorCol = 0;
+  }
+
+  #leaveAltScreen() {
+    if (!this.altScreen) return;
+    this.altScreen = false;
+    if (this.savedMain) {
+      this.screen = this.savedMain.screen;
+      this.cursorRow = Math.min(this.savedMain.cursorRow, this.rows - 1);
+      this.cursorCol = Math.min(this.savedMain.cursorCol, this.cols - 1);
+      this.savedMain = null;
+      this.resize(this.cols, this.rows);
+    } else {
+      this.screen = this.#createScreen(this.rows, this.cols);
+      this.cursorRow = 0;
+      this.cursorCol = 0;
+    }
+  }
+
+  #applySgr(raw) {
+    const codes = raw === "" ? [0] : raw.split(";").map((x) => (x === "" ? 0 : Number(x)));
+    for (const code of codes) {
+      if (Number.isNaN(code)) continue;
+      if (code === 0) {
+        this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
+      } else if (code === 1) {
+        this.sgr.bold = true;
+      } else if (code === 2) {
+        this.sgr.dim = true;
+      } else if (code === 7) {
+        this.sgr.inv = true;
+      } else if (code === 22) {
+        this.sgr.bold = false;
+        this.sgr.dim = false;
+      } else if (code === 27) {
+        this.sgr.inv = false;
+      } else if (code === 39) {
+        this.sgr.fg = "";
+      } else if (code === 49) {
+        this.sgr.bg = "";
+      } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+        this.sgr.fg = String(code);
+      } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+        this.sgr.bg = String(code);
+      }
+    }
+  }
+
+  #execCsi(cmd, body) {
+    const isPrivate = body.startsWith("?");
+    const cleanBody = isPrivate ? body.slice(1) : body;
+    const nums = cleanBody === "" ? [] : cleanBody.split(";").map((x) => (x === "" ? 0 : Number(x)));
+    const p1 = nums[0] || 0;
+    const p2 = nums[1] || 0;
+
+    if (isPrivate) {
+      if ((cmd === "h" || cmd === "l") && cleanBody.split(";").includes("1049")) {
+        if (cmd === "h") this.#enterAltScreen();
+        else this.#leaveAltScreen();
+      }
+      return;
+    }
+
+    switch (cmd) {
+      case "m":
+        this.#applySgr(cleanBody);
+        break;
+      case "A":
+        this.cursorRow = Math.max(0, this.cursorRow - (p1 || 1));
+        break;
+      case "B":
+        this.cursorRow = Math.min(this.rows - 1, this.cursorRow + (p1 || 1));
+        break;
+      case "C":
+        this.cursorCol = Math.min(this.cols - 1, this.cursorCol + (p1 || 1));
+        break;
+      case "D":
+        this.cursorCol = Math.max(0, this.cursorCol - (p1 || 1));
+        break;
+      case "G":
+        this.cursorCol = Math.max(0, Math.min(this.cols - 1, (p1 || 1) - 1));
+        break;
+      case "H":
+      case "f":
+        this.cursorRow = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
+        this.cursorCol = Math.max(0, Math.min(this.cols - 1, (p2 || 1) - 1));
+        break;
+      case "K": {
+        const row = this.screen[this.cursorRow];
+        if (p1 === 0) {
+          for (let c = this.cursorCol; c < this.cols; c += 1) row[c] = emptyCell();
+        } else if (p1 === 1) {
+          for (let c = 0; c <= Math.min(this.cursorCol, this.cols - 1); c += 1) row[c] = emptyCell();
+        } else if (p1 === 2) {
+          this.screen[this.cursorRow] = makeEmptyRow(this.cols);
+        }
+        break;
+      }
+      case "J": {
+        if (p1 === 0) {
+          for (let c = this.cursorCol; c < this.cols; c += 1) this.screen[this.cursorRow][c] = emptyCell();
+          for (let r = this.cursorRow + 1; r < this.rows; r += 1) this.screen[r] = makeEmptyRow(this.cols);
+        } else if (p1 === 1) {
+          for (let r = 0; r < this.cursorRow; r += 1) this.screen[r] = makeEmptyRow(this.cols);
+          for (let c = 0; c <= Math.min(this.cursorCol, this.cols - 1); c += 1) this.screen[this.cursorRow][c] = emptyCell();
+        } else if (p1 === 2 || p1 === 3) {
+          if (p1 === 3) this.scrollback = [];
+          this.screen = this.#createScreen(this.rows, this.cols);
+        }
+        break;
+      }
+      case "P": {
+        const n = Math.max(1, p1);
+        const row = this.screen[this.cursorRow];
+        row.splice(this.cursorCol, n);
+        while (row.length < this.cols) row.push(emptyCell());
+        break;
+      }
+      case "@": {
+        const n = Math.max(1, p1);
+        const row = this.screen[this.cursorRow];
+        for (let i = 0; i < n; i += 1) row.splice(this.cursorCol, 0, emptyCell());
+        row.length = this.cols;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  feed(text) {
+    for (const ch of text) {
+      const code = ch.codePointAt(0);
+      if (this.parserState === "osc") {
+        if (this.oscEsc) {
+          this.oscEsc = false;
+          if (ch === "\\") {
+            this.parserState = "normal";
+          }
+          continue;
+        }
+        if (code === 0x07) {
+          this.parserState = "normal";
+        } else if (code === 0x1b) {
+          this.oscEsc = true;
+        }
+        continue;
+      }
+
+      if (this.parserState === "esc") {
+        if (ch === "[") {
+          this.parserState = "csi";
+          this.csiBuf = "";
+        } else if (ch === "]") {
+          this.parserState = "osc";
+          this.oscEsc = false;
+        } else {
+          if (ch === "M") {
+            this.cursorRow = Math.max(0, this.cursorRow - 1);
+          }
+          this.parserState = "normal";
+        }
+        continue;
+      }
+
+      if (this.parserState === "csi") {
+        if (code >= 0x40 && code <= 0x7e) {
+          this.#execCsi(ch, this.csiBuf);
+          this.parserState = "normal";
+          this.csiBuf = "";
+        } else {
+          this.csiBuf += ch;
+          if (this.csiBuf.length > 64) {
+            this.parserState = "normal";
+            this.csiBuf = "";
+          }
+        }
+        continue;
+      }
+
+      if (code === 0x1b) {
+        this.parserState = "esc";
+      } else if (ch === "\r") {
+        this.cursorCol = 0;
+      } else if (ch === "\n") {
+        this.#lineFeed();
+      } else if (code === 0x08) {
+        this.cursorCol = Math.max(0, this.cursorCol - 1);
+      } else if (ch === "\t") {
+        const nextStop = Math.min(this.cols - 1, (Math.floor(this.cursorCol / 8) + 1) * 8);
+        while (this.cursorCol < nextStop) this.#putChar(" ");
+      } else if (code < 0x20 || code === 0x7f) {
+        // Ignore control chars like BEL
+      } else {
+        this.#putChar(ch);
+      }
+    }
+  }
+
+  #rowText(row) {
+    let s = "";
+    for (let c = 0; c < row.length; c += 1) s += row[c].ch;
+    return s.replace(/\s+$/, "");
+  }
+
+  getPlainText() {
+    const lines = [];
+    if (!this.altScreen) {
+      for (const r of this.scrollback) lines.push(this.#rowText(r));
+    }
+    let lastNonEmpty = -1;
+    for (let r = 0; r < this.screen.length; r += 1) {
+      if (this.#rowText(this.screen[r]).length > 0 || r === this.cursorRow) {
+        lastNonEmpty = r;
+      }
+    }
+    for (let r = 0; r <= lastNonEmpty; r += 1) {
+      lines.push(this.#rowText(this.screen[r]));
+    }
+    return lines.join("\n");
+  }
+
+  #renderRowHtml(row, cursorCol = -1, focused = false, ghostSuffix = "") {
+    let lastVisible = cursorCol;
+    for (let c = row.length - 1; c >= 0; c -= 1) {
+      if (row[c].ch !== " " || row[c].style) {
+        if (c > lastVisible) lastVisible = c;
+        break;
+      }
+    }
+    if (lastVisible < 0) {
+      if (cursorCol >= 0) {
+        const cls = focused ? "term-cursor focused" : "term-cursor";
+        const ghost = ghostSuffix ? `<span class="term-ghost">${escapeHtml(ghostSuffix)}</span>` : "";
+        return `<span class="${cls}"> </span>${ghost}`;
+      }
+      return " ";
+    }
+
+    const out = [];
+    let spanStyle = null;
+    let spanBuf = "";
+    const flushSpan = () => {
+      if (!spanBuf) return;
+      if (spanStyle) {
+        out.push(`<span class="${spanStyle}">${escapeHtml(spanBuf)}</span>`);
+      } else {
+        out.push(escapeHtml(spanBuf));
+      }
+      spanBuf = "";
+    };
+
+    const limit = Math.max(lastVisible, cursorCol);
+    for (let c = 0; c <= limit; c += 1) {
+      const cell = c < row.length ? row[c] : emptyCell();
+      if (c === cursorCol) {
+        flushSpan();
+        const cls = focused ? "term-cursor focused" : "term-cursor";
+        const curCls = cell.style ? `${cls} ${cell.style}` : cls;
+        out.push(`<span class="${curCls}">${escapeHtml(cell.ch)}</span>`);
+        if (ghostSuffix) {
+          out.push(`<span class="term-ghost">${escapeHtml(ghostSuffix)}</span>`);
+        }
+        continue;
+      }
+      if (spanStyle !== cell.style) {
+        flushSpan();
+        spanStyle = cell.style;
+      }
+      spanBuf += cell.ch;
+    }
+    flushSpan();
+    return out.join("");
+  }
+
+  renderHtml({ focused = false, ghostSuffix = "" } = {}) {
+    const htmlLines = [];
+    if (!this.altScreen) {
+      for (const r of this.scrollback) {
+        htmlLines.push(`<div class="term-vrow">${this.#renderRowHtml(r)}</div>`);
+      }
+    }
+    let lastNonEmpty = this.cursorRow;
+    for (let r = this.screen.length - 1; r > this.cursorRow; r -= 1) {
+      if (this.#rowText(this.screen[r]).length > 0) {
+        lastNonEmpty = r;
+        break;
+      }
+    }
+    for (let r = 0; r <= lastNonEmpty; r += 1) {
+      const isCursorRow = r === this.cursorRow;
+      const curCol = isCursorRow ? Math.min(this.cursorCol, this.cols - 1) : -1;
+      const rowGhost = isCursorRow && !this.altScreen ? ghostSuffix : "";
+      htmlLines.push(
+        `<div class="term-vrow">${this.#renderRowHtml(this.screen[r], curCol, focused, rowGhost)}</div>`,
+      );
+    }
+    return htmlLines.join("");
+  }
+}
+
+export const COMMAND_CATALOG = [
+  { cmd: "ls -la", desc: "列出目录详细信息" },
+  { cmd: "ll", desc: "快捷长格式目录列表" },
+  { cmd: "pwd", desc: "显示当前工作目录" },
+  { cmd: "cd /var/log", desc: "切换至系统日志目录" },
+  { cmd: "whoami", desc: "查看当前登录用户" },
+  { cmd: "id", desc: "查看 UID/GID 及所属组" },
+  { cmd: "uname -a", desc: "查看内核与系统架构" },
+  { cmd: "uptime", desc: "查看运行时间与系统负载" },
+  { cmd: "free -h", desc: "查看内存使用情况" },
+  { cmd: "df -h", desc: "查看磁盘挂载与占用" },
+  { cmd: "du -sh *", desc: "统计当前目录大小" },
+  { cmd: "top", desc: "实时查看进程与 CPU 占用" },
+  { cmd: "htop", desc: "交互式系统资源监控" },
+  { cmd: "ps aux | grep ", desc: "过滤运行中的进程" },
+  { cmd: "ss -tulpn", desc: "查看监听端口与进程" },
+  { cmd: "netstat -tulpn", desc: "查看网络连接与监听" },
+  { cmd: "ip addr", desc: "查看网卡与 IP 地址" },
+  { cmd: "ip route", desc: "查看系统路由表" },
+  { cmd: "ping -c 4 ", desc: "测试网络连通性" },
+  { cmd: "curl -i ", desc: "发送 HTTP 请求并显示响应头" },
+  { cmd: "dig ", desc: "DNS 解析诊断" },
+  { cmd: "tail -f /var/log/syslog", desc: "实时追踪系统日志" },
+  { cmd: "journalctl -xeu ", desc: "查看服务错误日志" },
+  { cmd: "journalctl -n 100 --no-pager", desc: "查看最近 100 条系统日志" },
+  { cmd: "systemctl status ", desc: "检查 systemd 服务状态" },
+  { cmd: "systemctl restart ", desc: "重启 systemd 服务" },
+  { cmd: "systemctl daemon-reload", desc: "重载 systemd 配置" },
+  { cmd: "systemctl list-units --failed", desc: "查看异常服务单元" },
+  { cmd: "docker ps -a", desc: "列出所有容器" },
+  { cmd: "docker logs -f --tail 100 ", desc: "追踪容器日志输出" },
+  { cmd: "docker exec -it ", desc: "进入容器交互终端" },
+  { cmd: "docker compose ps", desc: "查看 Compose 服务状态" },
+  { cmd: "docker system df", desc: "查看 Docker 磁盘占用" },
+  { cmd: "kubectl get pods -A", desc: "查看全命名空间 Pod" },
+  { cmd: "kubectl get nodes -o wide", desc: "查看集群节点详情" },
+  { cmd: "kubectl logs -f ", desc: "追踪 Pod 日志" },
+  { cmd: "kubectl describe pod ", desc: "查看 Pod 事件详情" },
+  { cmd: "kubectl exec -it ", desc: "进入 Pod 容器" },
+  { cmd: "nginx -t", desc: "检查 Nginx 配置语法" },
+  { cmd: "nginx -s reload", desc: "平滑重载 Nginx 配置" },
+  { cmd: "git status", desc: "查看 Git 工作区状态" },
+  { cmd: "git log --oneline -n 20", desc: "查看最近提交历史" },
+  { cmd: "grep -rn ", desc: "递归检索文件内容" },
+  { cmd: "find . -maxdepth 3 -name ", desc: "按文件名查找" },
+  { cmd: "tar -czvf ", desc: "打包压缩目录" },
+  { cmd: "tar -xzvf ", desc: "解压 tar.gz 文件" },
+  { cmd: "cat /etc/os-release", desc: "查看发行版版本" },
+  { cmd: "lsof -i :", desc: "查看端口占用详情" },
+  { cmd: "vmstat 1 5", desc: "采样 CPU/内存/IO 状态" },
+  { cmd: "iostat -xz 1", desc: "采样磁盘 IO 延迟" },
+  { cmd: "crontab -l", desc: "查看定时任务列表" },
+  { cmd: "env", desc: "查看当前环境变量" },
+  { cmd: "history | tail -n 30", desc: "查看最近命令历史" },
+  { cmd: "exit", desc: "退出当前 Shell 会话" },
+];
+
+export function extractActiveCommandPrefix(lineBuf) {
+  const parts = String(lineBuf || "").split(/&&|\|\||;|\|/);
+  return (parts[parts.length - 1] || "").replace(/^\s+/, "");
+}
+
+export function getCommandSuggestions(lineBuf, history = [], limit = 6) {
+  const active = extractActiveCommandPrefix(lineBuf);
+  if (!active) return [];
+  const qLower = active.toLowerCase();
+
+  const seen = new Set();
+  const prefixMatches = [];
+  const subMatches = [];
+
+  const pushCandidate = (cmd, desc, source) => {
+    const normalized = String(cmd || "").trimStart();
+    if (!normalized || seen.has(normalized) || normalized === active) return;
+    seen.add(normalized);
+    const lower = normalized.toLowerCase();
+    if (lower.startsWith(qLower)) {
+      prefixMatches.push({
+        cmd: normalized,
+        suffix: normalized.slice(active.length),
+        desc,
+        source,
+      });
+    } else if (active.length >= 2 && lower.includes(qLower)) {
+      subMatches.push({
+        cmd: normalized,
+        suffix: "",
+        desc,
+        source,
+      });
+    }
+  };
+
+  for (const h of history) {
+    pushCandidate(h, "最近执行记录", "历史");
+  }
+  for (const item of COMMAND_CATALOG) {
+    pushCandidate(item.cmd, item.desc, "常用");
+  }
+
+  return [...prefixMatches, ...subMatches].slice(0, limit);
+}

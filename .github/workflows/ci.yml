@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    name: Frontend Build & Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and verify frontend bundle
+        run: |
+          cd frontend && npm run build && cd ..
+          node --check frontend/dist/terminal.js
+          node --check frontend/dist/app.js
+          python3 - <<'PY'
+          import re
+
+          html = open("frontend/dist/index.html", encoding="utf-8").read()
+          app = open("frontend/dist/app.js", encoding="utf-8").read()
+          assert not re.findall(r"https?://", html), "external URL found in frontend/dist/index.html"
+          defined_ids = set(re.findall(r'id="([^"]+)"', html)) | set(re.findall(r'id="([^"]+)"', app))
+          js_ids = set(re.findall(r'\$\("([^"]+)"\)', app))
+          missing = sorted(js_ids - defined_ids)
+          assert not missing, f"missing DOM IDs: {missing}"
+          print(f"Frontend checks passed: {len(js_ids)} DOM IDs verified, 0 external URLs")
+          PY
+
+  rust:
+    name: Rust Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & build embedded frontend
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend assets for rust-embed
+        run: node frontend/build.mjs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Modorch preflight check
+        run: |
+          if [ -f .agents/skills/modorch-app-development/scripts/preflight.py ]; then
+            python3 .agents/skills/modorch-app-development/scripts/preflight.py --manifest-path Cargo.toml
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace --locked
+
+  windows-check:
+    name: Windows Compile Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend assets for rust-embed
+        run: node frontend/build.mjs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check on Windows
+        run: cargo check --workspace --all-targets --locked

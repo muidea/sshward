@@ -1,0 +1,55 @@
+[server]
+# 默认仅监听本地回环，通过 Nginx / Caddy / Traefik 反代终结 TLS
+listen_addr = "127.0.0.1:8080"
+jwt_secret_env = "BASTION_JWT_SECRET"
+master_key_env = "BASTION_VAULT_MASTER_KEY"
+session_idle_timeout_sec = 1800
+ws_ticket_ttl_sec = 30
+
+[storage]
+sqlite_path = "./data/bastion.db"
+max_connections = 16
+busy_timeout_ms = 5000
+
+[router]
+connect_timeout_sec = 10
+keepalive_interval_sec = 30
+bastion_pool_max_idle_sec = 300
+max_hops = 5
+max_conns_per_node = 4
+max_channels_per_conn = 8
+
+[audit]
+enabled = true
+storage_dir = "./data/recordings"
+channel_capacity = 4096
+overflow_policy = "drop"
+retention_days = 90
+
+[sftp]
+enabled = true
+max_upload_size_mb = 512
+idle_timeout_sec = 300
+denied_paths = [
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/boot"
+]
+
+# 高危命令实时防误操作护栏规则（支持热更新）
+[[security.command_rules]]
+name = "block-root-rm"
+pattern = '^(sudo\s+)?rm\s+.*(-[a-zA-Z]*[rf]|--recursive|--force).*\s+(/(\s|$)|/\*|/etc\b|/usr\b|/var\b|/boot\b|/home\b)'
+action = "block"
+
+[[security.command_rules]]
+name = "block-disk-wipe"
+pattern = '^(sudo\s+)?(mkfs(\.[a-z0-9]+)?\s+|dd\s+.*\bof=/dev/(sd|vd|nvme|hd|mapper/))'
+action = "block"
+
+[[security.command_rules]]
+name = "block-fork-bomb"
+pattern = ':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'
+action = "block"

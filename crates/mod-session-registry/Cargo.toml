@@ -1,0 +1,15 @@
+[package]
+name = "mod-session-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bastion-core.workspace = true
+dashmap.workspace = true
+modorch.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

@@ -1,0 +1,106 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/bastion-core",
+    "crates/mod-config-store",
+    "crates/mod-sqlite-store",
+    "crates/mod-auth-vault",
+    "crates/mod-session-registry",
+    "crates/mod-ssh-router",
+    "crates/mod-sftp-gateway",
+    "crates/mod-audit-recorder",
+    "crates/mod-terminal-proxy",
+    "crates/mod-http-ingress",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+aes-gcm = "0.11"
+anyhow = "1.0"
+arc-swap = "1.9"
+argon2 = "0.6"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+base32 = "0.5"
+bastion-core = { path = "crates/bastion-core" }
+bytes = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dashmap = "6.1"
+futures = "0.3"
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
+modorch = { git = "https://github.com/muidea/modorch-rs.git", rev = "336ba20196044e1b81fb2ca297a18b5e258a5800", features = ["config-toml"] }
+mod-audit-recorder = { path = "crates/mod-audit-recorder" }
+mod-auth-vault = { path = "crates/mod-auth-vault" }
+mod-config-store = { path = "crates/mod-config-store" }
+mod-http-ingress = { path = "crates/mod-http-ingress" }
+mod-session-registry = { path = "crates/mod-session-registry" }
+mod-sftp-gateway = { path = "crates/mod-sftp-gateway" }
+mod-sqlite-store = { path = "crates/mod-sqlite-store" }
+mod-ssh-router = { path = "crates/mod-ssh-router" }
+mod-terminal-proxy = { path = "crates/mod-terminal-proxy" }
+rand = "0.10"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+russh = "0.65"
+russh-sftp = "4.0"
+rust-embed = "8.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+totp-rs = { version = "6.0", features = ["gen_secret", "otpauth"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[package]
+name = "bastion-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bastion-core.workspace = true
+clap.workspace = true
+mod-audit-recorder.workspace = true
+mod-auth-vault.workspace = true
+mod-config-store.workspace = true
+mod-http-ingress.workspace = true
+mod-session-registry.workspace = true
+mod-sftp-gateway.workspace = true
+mod-sqlite-store.workspace = true
+mod-ssh-router.workspace = true
+mod-terminal-proxy.workspace = true
+modorch.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+russh.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true

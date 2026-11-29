@@ -1,0 +1,318 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, e.g. v0.1.0; defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+      publish_release:
+        description: "Create/publish GitHub Release (false = build & upload artifacts only)"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release Readiness
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          input_prerelease = os.environ.get("INPUT_PRERELEASE", "false").lower() == "true"
+          input_publish = os.environ.get("INPUT_PUBLISH_RELEASE", "false").lower() == "true"
+
+          if event == "push":
+              tag = ref_name
+              if not tag.startswith("v"):
+                  raise SystemExit(f"Release tag must start with 'v': {tag}")
+              tag_ver = tag[1:]
+              if tag_ver != cargo_ver:
+                  raise SystemExit(
+                      f"Tag version ({tag_ver}) does not match Cargo.toml [workspace.package].version ({cargo_ver})"
+                  )
+              should_publish = True
+          else:
+              tag = input_tag if input_tag else f"v{cargo_ver}"
+              if not re.match(r"^v\d+\.\d+\.\d+", tag):
+                  raise SystemExit(f"Invalid release tag format: {tag}")
+              should_publish = input_publish
+
+          is_prerelease = input_prerelease or ("-" in tag)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={cargo_ver}\n")
+              out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              out.write(f"should_publish={'true' if should_publish else 'false'}\n")
+          print(f"Resolved tag={tag}, version={cargo_ver}, is_prerelease={is_prerelease}, should_publish={should_publish}")
+          PY
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and verify frontend bundle
+        run: |
+          cd frontend && npm run build && cd ..
+          node --check frontend/dist/terminal.js
+          node --check frontend/dist/app.js
+          python3 - <<'PY'
+          import re
+
+          html = open("frontend/dist/index.html", encoding="utf-8").read()
+          app = open("frontend/dist/app.js", encoding="utf-8").read()
+          assert not re.findall(r"https?://", html), "external URL found in frontend/dist/index.html"
+          defined_ids = set(re.findall(r'id="([^"]+)"', html)) | set(re.findall(r'id="([^"]+)"', app))
+          js_ids = set(re.findall(r'\$\("([^"]+)"\)', app))
+          missing = sorted(js_ids - defined_ids)
+          assert not missing, f"missing DOM IDs: {missing}"
+          PY
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Modorch preflight check
+        run: |
+          if [ -f .agents/skills/modorch-app-development/scripts/preflight.py ]; then
+            python3 .agents/skills/modorch-app-development/scripts/preflight.py --manifest-path Cargo.toml
+          fi
+
+      - name: Check formatting & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_suffix: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: bastion-gateway
+            cross: false
+            smoke_test: true
+          - asset_suffix: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: bastion-gateway
+            cross: true
+            smoke_test: false
+          - asset_suffix: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: bastion-gateway.exe
+            cross: false
+            smoke_test: true
+          - asset_suffix: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: bastion-gateway
+            cross: false
+            smoke_test: true
+          - asset_suffix: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: bastion-gateway
+            cross: false
+            smoke_test: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend assets for rust-embed
+        run: node frontend/build.mjs
+
+      - name: Install Linux aarch64 cross-compilation toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.asset_suffix }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binary --version
+        if: matrix.smoke_test
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+
+      - name: Package tar.gz archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
+          mkdir -p "dist-artifacts/${BUNDLE}/config"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist-artifacts/${BUNDLE}/"
+          chmod +x "dist-artifacts/${BUNDLE}/${{ matrix.bin }}"
+          cp config/application.toml config/bastion.toml "dist-artifacts/${BUNDLE}/config/"
+          cp -r deploy "dist-artifacts/${BUNDLE}/deploy"
+          cp README.md LICENSE "dist-artifacts/${BUNDLE}/"
+          tar -C dist-artifacts -czf "dist-artifacts/${BUNDLE}.tar.gz" "${BUNDLE}"
+          rm -rf "dist-artifacts/${BUNDLE}"
+          (
+            cd dist-artifacts
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${BUNDLE}.tar.gz" > "${BUNDLE}.tar.gz.sha256"
+            else
+              shasum -a 256 "${BUNDLE}.tar.gz" > "${BUNDLE}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundle = "bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
+          $stage = Join-Path "dist-artifacts" $bundle
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "config") | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" $stage
+          Copy-Item "config\application.toml", "config\bastion.toml" (Join-Path $stage "config")
+          Copy-Item "deploy" (Join-Path $stage "deploy") -Recurse
+          Copy-Item "README.md", "LICENSE" $stage
+          $zipPath = "dist-artifacts\${bundle}.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          Remove-Item $stage -Recurse -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          $line = "${hash}  ${bundle}.zip`n"
+          [System.IO.File]::WriteAllText((Resolve-Path "dist-artifacts").Path + "\${bundle}.zip.sha256", $line, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bastion-gateway-${{ matrix.asset_suffix }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: needs.verify.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -la
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Bastion Gateway ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## Bastion Gateway ${{ needs.verify.outputs.tag }}
+
+            Lightweight self-hosted Web SSH / SFTP Bastion Gateway with embedded console UI, envelope-encrypted credential vault, multi-hop ProxyJump, TOFU host key verification, and Asciicast v2 audit recording.
+
+            ### Included Artifacts
+            - `linux-x86_64` / `linux-aarch64` (`.tar.gz` — includes `config/`, hardened `deploy/linux/bastion-gateway.service`, and `install-service.sh`)
+            - `windows-x86_64` (`.zip` — includes `config/`, `deploy/windows/install-service.ps1`, and native Windows Service support)
+            - `macos-aarch64` / `macos-x86_64` (`.tar.gz`)
+            - `SHA256SUMS.txt` (SHA-256 checksums for all release archives)
+
+            ### Quick Verification
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ./bastion-gateway --version
+            ```

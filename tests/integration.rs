@@ -1,0 +1,1091 @@
+use bastion_core::config::BastionConfig;
+use bastion_core::model::{
+    AssetSummary, AuditEventRecord, AuditSettings, AuditSettingsResponse, AuthType,
+    CreateAssetRequest, CreateCredentialRequest, CreateUserRequest, CredentialSummary, GrantEntry,
+    LoginResponse, SessionAuditRecord, TicketResponse, UpdateCredentialRequest,
+    UpdateGrantsRequest, UserRole,
+};
+use bastion_gateway::{BuildOptions, build_application};
+use futures::{SinkExt, StreamExt};
+use modorch::ShutdownOptions;
+use modorch::config::CompositionConfig;
+use russh::server::{Auth, ChannelOpenHandle, Handler as SshServerHandler, Msg, Server, Session};
+use russh::{Channel, ChannelId, Pty};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+#[tokio::test]
+async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("bastion.db");
+    let rec_dir = tmp.path().join("recordings");
+
+    let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config =
+        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+    bastion_config.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config.storage.sqlite_path = db_path.to_string_lossy().into_owned();
+    bastion_config.audit.storage_dir = rec_dir.to_string_lossy().into_owned();
+
+    let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
+    let app = build_application(BuildOptions {
+        app_config,
+        bastion_config,
+        override_master_key: Some("test-master-key-32-chars-minimum!".into()),
+        override_jwt_secret: Some("test-jwt-secret-32-chars-minimum!".into()),
+        addr_sink: Some(addr_sink.clone()),
+    })
+    .unwrap();
+
+    // COMP-002: build() 阶段不能创建数据库或监听器副作用
+    assert!(!db_path.exists(), "build must not create sqlite database");
+    assert!(addr_sink.lock().unwrap().is_none(), "build must not listen");
+
+    let handle = app.start().await.unwrap();
+    let addr = addr_sink
+        .lock()
+        .unwrap()
+        .expect("ingress must be bound and listening");
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 健康检查
+    let hz = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(hz.status(), 200);
+
+    // 2. 默认管理员登录
+    let login_resp: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "Admin@123456"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = login_resp.token;
+
+    // 3. 录入凭证与两台资产（含一级跳板链）
+    let cred: CredentialSummary = client
+        .post(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&admin_token)
+        .json(&CreateCredentialRequest {
+            name: "prod-ssh-key".into(),
+            auth_type: AuthType::Password,
+            username: "ops".into(),
+            secret: "super-secret-password".into(),
+            passphrase: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let jump: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&admin_token)
+        .json(&CreateAssetRequest {
+            name: "dmz-jump".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            credential_id: cred.id.clone(),
+            proxy_chain: vec![],
+            tags: vec!["dmz".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let target: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&admin_token)
+        .json(&CreateAssetRequest {
+            name: "prod-db".into(),
+            host: "10.0.1.50".into(),
+            port: 22,
+            credential_id: cred.id.clone(),
+            proxy_chain: vec![jump.id.clone()],
+            tags: vec!["db".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4. 创建普通运维用户，验证未授权时被拒绝，授权后放行
+    let created_user: serde_json::Value = client
+        .post(format!("{base}/api/v1/users"))
+        .bearer_auth(&admin_token)
+        .json(&CreateUserRequest {
+            username: "alice".into(),
+            password: "AlicePassword123".into(),
+            role: UserRole::Operator,
+            enable_totp: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_id = created_user["user"]["id"].as_str().unwrap().to_string();
+
+    let alice_login: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "AlicePassword123"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let forbidden_ticket = client
+        .post(format!("{base}/api/v1/sessions/ticket"))
+        .bearer_auth(&alice_login.token)
+        .json(&serde_json::json!({ "asset_id": target.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_ticket.status(), 403);
+
+    // 授权 target 给 alice
+    let grant_res = client
+        .put(format!("{base}/api/v1/users/{alice_id}/grants"))
+        .bearer_auth(&admin_token)
+        .json(&UpdateGrantsRequest {
+            grants: vec![GrantEntry {
+                asset_id: target.id.clone(),
+                allow_sftp: true,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_res.status(), 204);
+
+    let listed_grants: Vec<GrantEntry> = client
+        .get(format!("{base}/api/v1/users/{alice_id}/grants"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_grants.len(), 1);
+    assert_eq!(listed_grants[0].asset_id, target.id);
+    assert!(listed_grants[0].allow_sftp);
+
+    let initial_rules: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/security/rules"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!initial_rules.is_empty());
+
+    let reload_res = client
+        .put(format!("{base}/api/v1/security/rules"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!([
+            {
+                "name": "block-iptables-flush",
+                "pattern": "(?:^|\\s)iptables\\s+-F",
+                "action": "block"
+            }
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_res.status(), 200);
+
+    let updated_rules: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/security/rules"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_rules.len(), 1);
+    assert_eq!(updated_rules[0]["name"], "block-iptables-flush");
+
+    let ticket: TicketResponse = client
+        .post(format!("{base}/api/v1/sessions/ticket"))
+        .bearer_auth(&alice_login.token)
+        .json(&serde_json::json!({ "asset_id": target.id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ticket.ticket.is_empty());
+
+    // 4b. 用户自助修改密码 & 管理员重置密码
+    let bad_pw = client
+        .post(format!("{base}/api/v1/auth/password"))
+        .bearer_auth(&alice_login.token)
+        .json(&serde_json::json!({
+            "current_password": "WrongPassword",
+            "new_password": "AliceNewPass123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw.status(), 401);
+
+    let ok_pw = client
+        .post(format!("{base}/api/v1/auth/password"))
+        .bearer_auth(&alice_login.token)
+        .json(&serde_json::json!({
+            "current_password": "AlicePassword123",
+            "new_password": "AliceNewPass123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_pw.status(), 204);
+
+    let old_login = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "AlicePassword123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), 401);
+
+    let new_login = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "AliceNewPass123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_login.status(), 200);
+
+    let admin_reset_pw = client
+        .patch(format!("{base}/api/v1/users/{alice_id}"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({ "password": "AdminResetPass999" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_reset_pw.status(), 200);
+
+    let reset_login = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "AdminResetPass999"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_login.status(), 200);
+
+    // 5. 测试通过 EventHub 发送强踢指令到 terminal-proxy
+    let kick_res = client
+        .post(format!("{base}/api/v1/sessions/non-existent-id/kick"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(kick_res["kicked"], false);
+
+    // 5a. 审计录像策略配置与权限/校验
+    let default_audit_cfg: AuditSettings = client
+        .get(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        default_audit_cfg,
+        AuditSettings {
+            enabled: true,
+            retention_days: 90,
+        }
+    );
+
+    let op_put_audit = client
+        .put(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&alice_login.token)
+        .json(&AuditSettings {
+            enabled: false,
+            retention_days: 7,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_put_audit.status(), 403);
+
+    let bad_retention_res = client
+        .put(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&admin_token)
+        .json(&AuditSettings {
+            enabled: true,
+            retention_days: 9999,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_retention_res.status(), 400);
+
+    let updated_audit_cfg: AuditSettingsResponse = client
+        .put(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&admin_token)
+        .json(&AuditSettings {
+            enabled: false,
+            retention_days: 7,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!updated_audit_cfg.enabled);
+    assert_eq!(updated_audit_cfg.retention_days, 7);
+
+    let op_get_audit: AuditSettings = client
+        .get(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&alice_login.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        op_get_audit,
+        AuditSettings {
+            enabled: false,
+            retention_days: 7,
+        }
+    );
+
+    // 5b. 禁用用户后其既有 JWT 必须立即失效 (403)
+    let disable_res = client
+        .patch(format!("{base}/api/v1/users/{alice_id}"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({ "disabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_res.status(), 200);
+
+    let disabled_me = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .bearer_auth(&alice_login.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_me.status(), 403);
+
+    // 6. 检查式停机与资源完全排空
+    handle
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(handle.health().pending.operations, 0);
+    assert_eq!(handle.task_metrics().tasks, 0);
+
+    // 7. 使用同一 SQLite 文件重启实例，验证审计录像策略持久化生效
+    let app_config_2 =
+        CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config_2 =
+        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+    bastion_config_2.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config_2.storage.sqlite_path = db_path.to_string_lossy().into_owned();
+    bastion_config_2.audit.storage_dir = rec_dir.to_string_lossy().into_owned();
+    let addr_sink_2 = Arc::new(Mutex::new(None::<SocketAddr>));
+    let app_2 = build_application(BuildOptions {
+        app_config: app_config_2,
+        bastion_config: bastion_config_2,
+        override_master_key: Some("test-master-key-32-chars-minimum!".into()),
+        override_jwt_secret: Some("test-jwt-secret-32-chars-minimum!".into()),
+        addr_sink: Some(addr_sink_2.clone()),
+    })
+    .unwrap();
+    let handle_2 = app_2.start().await.unwrap();
+    let addr_2 = addr_sink_2.lock().unwrap().unwrap();
+    let persisted_cfg: AuditSettings = client
+        .get(format!("http://{addr_2}/api/v1/audits/settings"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_cfg,
+        AuditSettings {
+            enabled: false,
+            retention_days: 7,
+        }
+    );
+    handle_2
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+}
+
+#[derive(Clone)]
+struct MockSshServer {
+    received_inputs: Arc<Mutex<Vec<u8>>>,
+    resizes: Arc<Mutex<Vec<(u32, u32)>>>,
+}
+
+impl Server for MockSshServer {
+    type Handler = Self;
+
+    fn new_client(&mut self, _: Option<SocketAddr>) -> Self::Handler {
+        self.clone()
+    }
+}
+
+impl SshServerHandler for MockSshServer {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == "ops" && password == "mock-ssh-pass" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, b"welcome$ ".to_vec())?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.resizes.lock().unwrap().push((col_width, row_height));
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.received_inputs.lock().unwrap().extend_from_slice(data);
+        session.data(channel, data.to_vec())?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
+    // 1. 启动进程内 Mock SSHD
+    let ssh_inputs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let ssh_resizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let mut mock_srv = MockSshServer {
+        received_inputs: ssh_inputs.clone(),
+        resizes: ssh_resizes.clone(),
+    };
+    let ssh_cfg = Arc::new(russh::server::Config {
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap(),
+        ],
+        ..Default::default()
+    });
+    let (sshd_tx, sshd_rx) = tokio::sync::oneshot::channel();
+    let sshd_task = tokio::spawn(async move {
+        let running_sshd = mock_srv.run_on_socket(ssh_cfg, &ssh_listener);
+        let _ = sshd_tx.send(running_sshd.handle());
+        let _ = running_sshd.await;
+    });
+    let sshd_handle = sshd_rx.await.unwrap();
+
+    // 2. 启动 bastion-gateway 应用
+    let tmp = TempDir::new().unwrap();
+    let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config =
+        BastionConfig::parse_str(include_str!("../config/bastion.toml")).unwrap();
+    bastion_config.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config.server.trusted_proxies = vec![];
+    bastion_config.storage.sqlite_path = tmp.path().join("bastion.db").to_string_lossy().into();
+    bastion_config.audit.storage_dir = tmp.path().join("recordings").to_string_lossy().into();
+
+    let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
+    let handle = build_application(BuildOptions {
+        app_config,
+        bastion_config,
+        override_master_key: Some("e2e-master-key-32-chars-minimum!".into()),
+        override_jwt_secret: Some("e2e-jwt-secret-32-chars-minimum!".into()),
+        addr_sink: Some(addr_sink.clone()),
+    })
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+
+    let http_addr = addr_sink.lock().unwrap().unwrap();
+    let base = format!("http://{http_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 3. 登录、创建凭证并验证更新递增 version、创建指向 Mock SSHD 的资产
+    let login_resp: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "admin", "password": "Admin@123456" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login_resp.token;
+
+    let cred: CredentialSummary = client
+        .post(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&token)
+        .json(&CreateCredentialRequest {
+            name: "mock-ssh-cred".into(),
+            auth_type: AuthType::Password,
+            username: "ops".into(),
+            secret: "wrong-pass".into(),
+            passphrase: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let missing_secret_switch = client
+        .put(format!("{base}/api/v1/credentials/{}", cred.id))
+        .bearer_auth(&token)
+        .json(&UpdateCredentialRequest {
+            name: None,
+            auth_type: Some(AuthType::PrivateKey),
+            username: None,
+            secret: None,
+            passphrase: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_secret_switch.status(), 400);
+
+    let switched_to_key: CredentialSummary = client
+        .put(format!("{base}/api/v1/credentials/{}", cred.id))
+        .bearer_auth(&token)
+        .json(&UpdateCredentialRequest {
+            name: None,
+            auth_type: Some(AuthType::PrivateKey),
+            username: None,
+            secret: Some(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----"
+                    .into(),
+            ),
+            passphrase: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched_to_key.auth_type, AuthType::PrivateKey);
+    assert_eq!(switched_to_key.version, 2);
+
+    let updated_cred: CredentialSummary = client
+        .put(format!("{base}/api/v1/credentials/{}", cred.id))
+        .bearer_auth(&token)
+        .json(&UpdateCredentialRequest {
+            name: None,
+            auth_type: Some(AuthType::Password),
+            username: None,
+            secret: Some("mock-ssh-pass".into()),
+            passphrase: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_cred.auth_type, AuthType::Password);
+    assert_eq!(updated_cred.version, 3);
+
+    let asset: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "mock-sshd".into(),
+            host: ssh_addr.ip().to_string(),
+            port: ssh_addr.port(),
+            credential_id: cred.id.clone(),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4. 签发一次性 WS Ticket（携带伪造 X-Real-IP，验证未配置信任代理时不被采信）并建立 WebSocket 终端连接
+    let ticket: TicketResponse = client
+        .post(format!("{base}/api/v1/sessions/ticket"))
+        .bearer_auth(&token)
+        .header("X-Real-IP", "1.2.3.4")
+        .json(&serde_json::json!({ "asset_id": asset.id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_url = format!(
+        "ws://{http_addr}/ws/terminal/{}?ticket={}",
+        asset.id, ticket.ticket
+    );
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+    // 读取 connected 控制帧
+    let mut session_id = String::new();
+    let mut observed_output = Vec::new();
+    for _ in 0..4 {
+        if let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(3), ws_rx.next())
+            .await
+            .unwrap()
+        {
+            match msg {
+                WsMsg::Text(txt) => {
+                    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    if v["type"] == "connected" {
+                        session_id = v["session_id"].as_str().unwrap().to_string();
+                        break;
+                    }
+                }
+                WsMsg::Binary(b) => observed_output.extend_from_slice(&b),
+                _ => {}
+            }
+        }
+    }
+    assert!(!session_id.is_empty(), "must receive connected session_id");
+
+    // 5. 发送正常命令 + Resize 控制帧 + 触发高危拦截的命令
+    ws_tx
+        .send(WsMsg::Binary(b"echo hello\r".to_vec().into()))
+        .await
+        .unwrap();
+    ws_tx
+        .send(WsMsg::Text(
+            serde_json::json!({"type": "resize", "cols": 140, "rows": 42})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    ws_tx
+        .send(WsMsg::Binary(b"rm -rf /\r".to_vec().into()))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(WsMsg::Binary(b)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws_rx.next()).await
+        {
+            observed_output.extend_from_slice(&b);
+            let s = String::from_utf8_lossy(&observed_output);
+            if s.contains("echo hello") && s.contains("[BASTION BLOCKED]") {
+                break;
+            }
+        }
+    }
+    let output_str = String::from_utf8_lossy(&observed_output);
+    assert!(
+        output_str.contains("echo hello"),
+        "normal command should echo from mock sshd: {output_str}"
+    );
+    assert!(
+        output_str.contains("[BASTION BLOCKED]"),
+        "dangerous command must be blocked: {output_str}"
+    );
+
+    // 确认 Mock SSHD 收到了 echo hello，但未收到完整的 "rm -rf /\r" 回车执行
+    let ssh_raw = String::from_utf8_lossy(&ssh_inputs.lock().unwrap()).into_owned();
+    assert!(ssh_raw.contains("echo hello\r"));
+    assert!(!ssh_raw.contains("rm -rf /\r"));
+
+    // 5b. 创建普通用户 bob，验证其调用 /api/v1/sessions/active 不可窥探管理员的活跃会话
+    client
+        .post(format!("{base}/api/v1/users"))
+        .bearer_auth(&token)
+        .json(&CreateUserRequest {
+            username: "bob".into(),
+            password: "BobPassword123".into(),
+            role: UserRole::Operator,
+            enable_totp: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bob_login: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "bob", "password": "BobPassword123" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_sessions: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/sessions/active"))
+        .bearer_auth(&bob_login.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bob_sessions.is_empty(),
+        "operator must not see admin sessions"
+    );
+
+    // 6. 管理员通过 REST -> EventHub 强踢在线会话
+    let kick_res: serde_json::Value = client
+        .post(format!("{base}/api/v1/sessions/{session_id}/kick"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(kick_res["kicked"], true);
+
+    let mut got_kicked = false;
+    let kick_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < kick_deadline {
+        match tokio::time::timeout(Duration::from_millis(300), ws_rx.next()).await {
+            Ok(Some(Ok(WsMsg::Text(txt)))) if txt.contains("\"kicked\"") => {
+                got_kicked = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(got_kicked, "ws client must receive kicked control message");
+
+    // 7. 等待 audit-recorder 完成收尾并校验数据库与 .cast 文件
+    let mut final_audit: Option<SessionAuditRecord> = None;
+    for _ in 0..20 {
+        let audits: Vec<SessionAuditRecord> = client
+            .get(format!("{base}/api/v1/audits"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(a) = audits
+            .into_iter()
+            .find(|a| a.id == session_id && a.status == "kicked")
+        {
+            final_audit = Some(a);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let audit = final_audit.expect("session audit should finalize as kicked");
+    assert_eq!(audit.client_ip, "127.0.0.1");
+    assert_eq!(audit.blocked_count, 1);
+    assert_eq!(audit.dropped_frames, 0);
+    assert!(!audit.recording_incomplete);
+
+    let cast_text = client
+        .get(format!("{base}/api/v1/audits/{session_id}/cast"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(cast_text.contains("\"version\":2"));
+    assert!(cast_text.contains("\"140x42\""));
+    assert!(cast_text.contains("echo hello"));
+
+    let events: Vec<AuditEventRecord> = client
+        .get(format!("{base}/api/v1/audits/events"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(events.iter().any(|e| e.event_type == "command_blocked"));
+    assert!(events.iter().any(|e| e.event_type == "session_kicked"));
+
+    // 8. 校验 TOFU 指纹自动绑定并可重置
+    let assets_after: Vec<AssetSummary> = client
+        .get(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(assets_after[0].host_fingerprint.is_some());
+
+    let reset_status = client
+        .post(format!("{base}/api/v1/assets/{}/host-key/reset", asset.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(reset_status, 204);
+
+    // 8b. 关闭审计录像后，新建会话不生成 .cast 录像且回放返回 404
+    let disable_audit: AuditSettingsResponse = client
+        .put(format!("{base}/api/v1/audits/settings"))
+        .bearer_auth(&token)
+        .json(&AuditSettings {
+            enabled: false,
+            retention_days: 30,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!disable_audit.enabled);
+
+    let ticket2: TicketResponse = client
+        .post(format!("{base}/api/v1/sessions/ticket"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "asset_id": asset.id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_url2 = format!(
+        "ws://{http_addr}/ws/terminal/{}?ticket={}",
+        asset.id, ticket2.ticket
+    );
+    let (mut ws_stream2, _) = tokio_tungstenite::connect_async(&ws_url2).await.unwrap();
+    let mut sid2 = String::new();
+    while let Some(Ok(msg)) = ws_stream2.next().await {
+        if let WsMsg::Text(txt) = msg
+            && txt.contains("\"connected\"")
+        {
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            sid2 = v["session_id"].as_str().unwrap().to_string();
+            break;
+        }
+    }
+    assert!(!sid2.is_empty());
+    let _ = ws_stream2.close(None).await;
+
+    let mut unrecorded_audit: Option<SessionAuditRecord> = None;
+    for _ in 0..20 {
+        let audits: Vec<SessionAuditRecord> = client
+            .get(format!("{base}/api/v1/audits"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(a) = audits
+            .into_iter()
+            .find(|a| a.id == sid2 && a.status == "closed")
+        {
+            unrecorded_audit = Some(a);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let unrec = unrecorded_audit.expect("second session should finalize as closed");
+    assert!(unrec.recording_path.is_empty());
+    let cast_404 = client
+        .get(format!("{base}/api/v1/audits/{sid2}/cast"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cast_404.status(), 404);
+
+    // 9. 关闭 Mock SSHD 并验证应用检查式停机完全排空
+    sshd_handle.shutdown("test complete".into());
+    let _ = sshd_task.await;
+
+    handle
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.health().pending.operations, 0);
+    assert_eq!(handle.task_metrics().tasks, 0);
+}

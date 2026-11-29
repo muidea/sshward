@@ -1,0 +1,16 @@
+/target
+/data
+/dist-artifacts
+/release-assets
+*.db
+*.db-wal
+*.db-shm
+*.cast
+*.env
+*.log
+*.tmp
+*.bak
+__pycache__/
+*.pyc
+.DS_Store
+node_modules
