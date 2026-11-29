@@ -231,10 +231,11 @@ jobs:
         run: |
           set -euo pipefail
           BUNDLE="bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
-          mkdir -p "dist-artifacts/${BUNDLE}/config"
+          mkdir -p "dist-artifacts/${BUNDLE}/config" "dist-artifacts/${BUNDLE}/docs"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist-artifacts/${BUNDLE}/"
           chmod +x "dist-artifacts/${BUNDLE}/${{ matrix.bin }}"
           cp config/application.toml config/bastion.toml "dist-artifacts/${BUNDLE}/config/"
+          cp docs/configuration.md "dist-artifacts/${BUNDLE}/docs/"
           cp -r deploy "dist-artifacts/${BUNDLE}/deploy"
           cp README.md LICENSE "dist-artifacts/${BUNDLE}/"
           tar -C dist-artifacts -czf "dist-artifacts/${BUNDLE}.tar.gz" "${BUNDLE}"
@@ -256,8 +257,10 @@ jobs:
           $bundle = "bastion-gateway-${{ needs.verify.outputs.tag }}-${{ matrix.asset_suffix }}"
           $stage = Join-Path "dist-artifacts" $bundle
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "config") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" $stage
           Copy-Item "config\application.toml", "config\bastion.toml" (Join-Path $stage "config")
+          Copy-Item "docs\configuration.md" (Join-Path $stage "docs")
           Copy-Item "deploy" (Join-Path $stage "deploy") -Recurse
           Copy-Item "README.md", "LICENSE" $stage
           $zipPath = "dist-artifacts\${bundle}.zip"
