@@ -74,6 +74,7 @@ const state = {
   editingHops: [],
   editingGrantsUserId: null,
   tempGrants: {},
+  deferredInstallPrompt: null,
 };
 
 const viewMeta = {
@@ -93,6 +94,10 @@ function applyTheme(mode, accent) {
   state.themeAccent = validAccent;
   document.documentElement.dataset.theme = validMode;
   document.documentElement.dataset.accent = validAccent;
+  const metaTheme = $("meta-theme-color");
+  if (metaTheme) {
+    metaTheme.setAttribute("content", validMode === "light" ? "#f1f5f9" : "#090d16");
+  }
   try {
     localStorage.setItem("sshward_theme", validMode);
     localStorage.setItem("sshward_accent", validAccent);
@@ -1883,7 +1888,21 @@ function bindEvents() {
   };
   $("btn-logout").onclick = () => forceLogout("");
 
-  // Theme & Accent Switcher
+  // Theme & Accent Switcher + Chrome App Install
+  $("btn-install-pwa").onclick = async () => {
+    const promptEv = state.deferredInstallPrompt;
+    if (!promptEv) return;
+    try {
+      await promptEv.prompt();
+      const choice = await promptEv.userChoice;
+      state.deferredInstallPrompt = null;
+      if (choice?.outcome === "accepted") {
+        $("btn-install-pwa").classList.add("hidden");
+      }
+    } catch (err) {
+      showToast(`应用安装触发失败: ${err.message}`, "warn");
+    }
+  };
   $("btn-theme-menu").onclick = (e) => {
     e.stopPropagation();
     $("theme-popover").classList.toggle("hidden");
@@ -2667,8 +2686,44 @@ setInterval(() => {
   renderPlayerFrame();
 }, 100);
 
+function initPwaSupport() {
+  const standaloneQuery = window.matchMedia("(display-mode: standalone)");
+  const wcoQuery = window.matchMedia("(display-mode: window-controls-overlay)");
+  const syncStandaloneFlag = () => {
+    const isStandalone = Boolean(
+      standaloneQuery.matches || wcoQuery.matches || window.navigator.standalone === true,
+    );
+    document.documentElement.classList.toggle("pwa-standalone", isStandalone);
+    if (isStandalone) {
+      $("btn-install-pwa")?.classList.add("hidden");
+    }
+  };
+  syncStandaloneFlag();
+  standaloneQuery.addEventListener?.("change", syncStandaloneFlag);
+  wcoQuery.addEventListener?.("change", syncStandaloneFlag);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.deferredInstallPrompt = e;
+    if (!document.documentElement.classList.contains("pwa-standalone")) {
+      $("btn-install-pwa")?.classList.remove("hidden");
+    }
+  });
+
+  window.addEventListener("appinstalled", () => {
+    state.deferredInstallPrompt = null;
+    $("btn-install-pwa")?.classList.add("hidden");
+    showToast("SSHWard 已安装为桌面应用", "success");
+  });
+}
+
 /* Boot */
 applyTheme(state.themeMode, state.themeAccent);
+initPwaSupport();
 bindEvents();
 if (state.token) {
   api("/api/v1/auth/me")

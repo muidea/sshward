@@ -53,9 +53,67 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. 健康检查
+    // 1. 健康检查与 Chrome App (PWA) 静态资产检查
     let hz = client.get(format!("{base}/healthz")).send().await.unwrap();
     assert_eq!(hz.status(), 200);
+
+    let manifest_resp = client
+        .get(format!("{base}/manifest.webmanifest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest_resp.status(), 200);
+    assert!(
+        manifest_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/manifest+json"))
+    );
+    let manifest_json: serde_json::Value = manifest_resp.json().await.unwrap();
+    assert_eq!(manifest_json["name"], "SSHWard");
+    assert_eq!(manifest_json["display"], "standalone");
+    assert!(
+        manifest_json["icons"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|i| i["sizes"] == "192x192")
+                && arr.iter().any(|i| i["sizes"] == "512x512"))
+    );
+
+    let sw_resp = client.get(format!("{base}/sw.js")).send().await.unwrap();
+    assert_eq!(sw_resp.status(), 200);
+    assert!(
+        sw_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/javascript"))
+    );
+    assert_eq!(
+        sw_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    for icon_path in ["/icon-192.png", "/icon-512.png"] {
+        let icon_resp = client
+            .get(format!("{base}{icon_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(icon_resp.status(), 200);
+        assert_eq!(
+            icon_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let bytes = icon_resp.bytes().await.unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 
     // 2. 默认管理员登录
     let login_resp: LoginResponse = client

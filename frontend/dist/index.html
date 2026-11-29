@@ -4,7 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SSHWard — SSH 堡垒机</title>
+  <meta name="theme-color" content="#090d16" id="meta-theme-color" />
+  <meta name="application-name" content="SSHWard" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="SSHWard" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -138,6 +146,7 @@
             <span>🔍 快速连接资产...</span>
             <span class="kbd">⌘K / Ctrl+K</span>
           </button>
+          <button class="btn btn-sm hidden" id="btn-install-pwa" title="将 SSHWard 安装为 Chrome 桌面应用">⬇ 安装应用</button>
           <button class="btn btn-sm" id="btn-theme-menu" title="切换深浅主题与强调色">🎨 主题</button>
           <button class="btn btn-sm" id="btn-refresh-view" title="刷新当前页面数据">↻ 刷新</button>
 

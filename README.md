@@ -15,7 +15,7 @@
 - **微内核契约编排**：遵循 `modorch-rs` `Initiator` / `Module` 角色分离、`ServiceHandle` / `ServiceLease` 租约屏障、`activate_ingress` 入口激活屏障、`TaskScheduler` 受管任务与 `shutdown_checked` 排空检查。
 - **信封加密凭证托管**：基于 `Argon2id`（`spawn_cpu`）派生 `KEK`，每条凭证独立随机 `DEK` 与独立 `96-bit Nonce` + AES-256-GCM AAD 封装，敏感内存 `Zeroize` 清零；支持在线切换密码/私钥认证方式。
 - **多级 ProxyJump 与 TOFU**：支持 DAG 环路检测、多连接跳板池隔离 `(asset_id, credential_id, cred_version)` 及原子 CAS TOFU 主机指纹校验。
-- **全功能 Web 终端与 SFTP**：主视图直接交互输入输出、选中复制/右键菜单/多行粘贴安全弹窗、命令历史与智能联想补全、深浅色主题与 5 种强调色实时切换（含终端主视图）。
+- **全功能 Web 终端与 SFTP**：主视图直接交互输入输出、选中复制/右键菜单/多行粘贴安全弹窗、命令历史与智能联想补全、深浅色主题与 5 种强调色实时切换（含终端主视图），支持 **Chrome App (PWA)** 独立桌面窗口安装运行。
 - **细粒度审计与录像策略**：WebSocket 终端含 `CommandFilter` 防误操作护栏（支持 TUI 自动旁路）与 Asciicast v2（`.cast`）流式 UTF-8 录像，支持管理台在线开关录像、设置保留天数（`0`=永久）及自动/即时清理。
 - **跨平台系统服务**：内置 Linux `systemd Type=notify`（`--service`）与 Windows 原生 Win32 SCM 服务调度器，及 `service install/uninstall/status/render-systemd` 管理子命令。
 
@@ -28,7 +28,7 @@
 ```bash
 # 1. 校验并解压
 sha256sum -c SHA256SUMS.txt --ignore-missing
-mkdir -p sshward && tar -xzf sshward-v0.1.0-linux-x86_64.tar.gz --strip-components=1 -C sshward
+mkdir -p sshward && tar -xzf sshward-v0.2.0-linux-x86_64.tar.gz --strip-components=1 -C sshward
 cd sshward
 
 # 2. 初始化密钥文件（请替换为随机 32 字节以上密钥，并 chmod 600 data/secrets.env）
@@ -80,6 +80,6 @@ cargo test --workspace --locked
 - **多平台发布**：[release.yml](.github/workflows/release.yml) 在推送 `v*` 标签（或手动触发 `workflow_dispatch`）时校验 tag 与 [Cargo.toml](Cargo.toml) 版本一致，并发布 `linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-aarch64`、`macos-x86_64` 归档包及 `SHA256SUMS.txt`。
 
 ```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
+git tag -a v0.2.0 -m "Release v0.2.0"
 git push origin master --tags
 ```

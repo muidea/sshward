@@ -1089,6 +1089,10 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
                 "application/javascript; charset=utf-8"
             } else if path.ends_with(".css") {
                 "text/css; charset=utf-8"
+            } else if path.ends_with(".webmanifest") {
+                "application/manifest+json; charset=utf-8"
+            } else if path.ends_with(".json") {
+                "application/json; charset=utf-8"
             } else if path.ends_with(".svg") {
                 "image/svg+xml; charset=utf-8"
             } else if path.ends_with(".png") {
@@ -1100,12 +1104,17 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
             } else {
                 "application/octet-stream"
             };
-            (
+            let mut resp = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, HeaderValue::from_static(mime))],
                 content.data.into_owned(),
             )
-                .into_response()
+                .into_response();
+            if path == "sw.js" || path == "manifest.webmanifest" {
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
+            resp
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
