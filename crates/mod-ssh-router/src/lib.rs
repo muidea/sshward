@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use bastion_core::model::{
-    AssetSummary, AuditEventRecord, CreateAssetRequest, UpdateAssetRequest, UserRole,
+    AssetSummary, AuditEventRecord, CreateAssetRequest, CreateCredentialRequest,
+    InlineCredentialInput, UpdateAssetRequest, UserRole,
 };
 use bastion_core::traits::{
     ConfigServiceRef, SqliteServiceRef, SshRouterService, SshRouterServiceRef, VaultServiceRef,
@@ -573,6 +574,73 @@ impl SshRouterInner {
         guard._target_handle = Some(target_arc.clone());
         Ok((target_arc, guard))
     }
+
+    async fn insert_inline_credential_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        asset_name: &str,
+        inline: InlineCredentialInput,
+    ) -> BastionResult<String> {
+        let trimmed_user = inline.username.trim();
+        if trimmed_user.is_empty() {
+            return Err(BastionError::BadRequest(
+                "credential username must be non-empty".into(),
+            ));
+        }
+
+        let resolved_name = match inline
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(custom) => custom.to_string(),
+            None => {
+                let base = format!("{asset_name}-{trimmed_user}");
+                let exists: Option<i64> =
+                    sqlx::query_scalar("SELECT 1 FROM credentials WHERE name = ?")
+                        .bind(&base)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                if exists.is_none() {
+                    base
+                } else {
+                    let suffix = Uuid::new_v4().simple().to_string();
+                    format!("{base}-{}", &suffix[..6])
+                }
+            }
+        };
+
+        let sealed = {
+            let vault_lease = self.vault.acquire()?;
+            vault_lease.0.seal_credential(CreateCredentialRequest {
+                name: resolved_name,
+                auth_type: inline.auth_type,
+                username: inline.username,
+                secret: inline.secret,
+                passphrase: inline.passphrase,
+            })?
+        };
+
+        sqlx::query(
+            "INSERT INTO credentials (id, name, auth_type, username, key_version, dek_enc, payload_enc, version, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(&sealed.id)
+        .bind(&sealed.name)
+        .bind(sealed.auth_type.as_str())
+        .bind(&sealed.username)
+        .bind(sealed.key_version)
+        .bind(&sealed.dek_enc)
+        .bind(&sealed.payload_enc)
+        .bind(sealed.created_at)
+        .bind(sealed.created_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| BastionError::Conflict(format!("create inline credential failed: {e}")))?;
+
+        Ok(sealed.id)
+    }
 }
 
 fn parse_asset_row(r: sqlx::sqlite::SqliteRow) -> AssetDbRow {
@@ -637,6 +705,31 @@ impl SshRouterService for SshRouterInner {
     }
 
     async fn create_asset(&self, req: CreateAssetRequest) -> BastionResult<AssetSummary> {
+        let name = req.name.trim().to_string();
+        let host = req.host.trim().to_string();
+        if name.is_empty() || host.is_empty() || req.port == 0 {
+            return Err(BastionError::BadRequest(
+                "asset name, host, and valid port are required".into(),
+            ));
+        }
+
+        let cred_id_opt = req
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if cred_id_opt.is_some() && req.credential.is_some() {
+            return Err(BastionError::BadRequest(
+                "provide either credential_id or credential, not both".into(),
+            ));
+        }
+        if cred_id_opt.is_none() && req.credential.is_none() {
+            return Err(BastionError::BadRequest(
+                "either credential_id or credential is required".into(),
+            ));
+        }
+
         let max_hops = {
             let lease = self.config.acquire()?;
             lease.0.config().router.max_hops
@@ -650,29 +743,40 @@ impl SshRouterService for SshRouterInner {
         let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".into());
 
         let lease = self.sqlite.acquire()?;
+        let mut tx = lease.0.pool().begin().await?;
+        let credential_id = match req.credential {
+            Some(inline) => {
+                self.insert_inline_credential_tx(&mut tx, &name, inline)
+                    .await?
+            }
+            None => cred_id_opt.unwrap(),
+        };
+
         sqlx::query(
             "INSERT INTO assets (id, name, host, port, credential_id, proxy_chain_json, tags_json, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(&req.name)
-        .bind(&req.host)
+        .bind(&name)
+        .bind(&host)
         .bind(i64::from(req.port))
-        .bind(&req.credential_id)
+        .bind(&credential_id)
         .bind(&proxy_json)
         .bind(&tags_json)
         .bind(now)
         .bind(now)
-        .execute(lease.0.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| BastionError::Conflict(format!("create asset failed: {e}")))?;
 
+        tx.commit().await?;
+
         Ok(AssetSummary {
             id,
-            name: req.name,
-            host: req.host,
+            name,
+            host,
             port: req.port,
-            credential_id: req.credential_id,
+            credential_id,
             proxy_chain: req.proxy_chain,
             host_fingerprint: None,
             tags: req.tags,
@@ -686,6 +790,33 @@ impl SshRouterService for SshRouterInner {
         req: UpdateAssetRequest,
     ) -> BastionResult<AssetSummary> {
         let existing = self.load_asset_row(asset_id).await?;
+        let new_name = req
+            .name
+            .map(|s| s.trim().to_string())
+            .unwrap_or(existing.name);
+        let new_host = req
+            .host
+            .map(|s| s.trim().to_string())
+            .unwrap_or(existing.host);
+        let new_port = req.port.unwrap_or(existing.port);
+        if new_name.is_empty() || new_host.is_empty() || new_port == 0 {
+            return Err(BastionError::BadRequest(
+                "asset name, host, and valid port are required".into(),
+            ));
+        }
+
+        let cred_id_opt = req
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if cred_id_opt.is_some() && req.credential.is_some() {
+            return Err(BastionError::BadRequest(
+                "provide either credential_id or credential, not both".into(),
+            ));
+        }
+
         let max_hops = {
             let lease = self.config.acquire()?;
             lease.0.config().router.max_hops
@@ -695,16 +826,21 @@ impl SshRouterService for SshRouterInner {
         graph.insert(asset_id.to_string(), new_chain.clone());
         validate_proxy_chain(Some(asset_id), &new_chain, &graph, max_hops)?;
 
-        let new_name = req.name.unwrap_or(existing.name);
-        let new_host = req.host.unwrap_or(existing.host);
-        let new_port = req.port.unwrap_or(existing.port);
-        let new_cred = req.credential_id.unwrap_or(existing.credential_id);
         let new_tags = req.tags.unwrap_or(existing.tags);
         let proxy_json = serde_json::to_string(&new_chain).unwrap_or_else(|_| "[]".into());
         let tags_json = serde_json::to_string(&new_tags).unwrap_or_else(|_| "[]".into());
         let now = Utc::now().timestamp();
 
         let lease = self.sqlite.acquire()?;
+        let mut tx = lease.0.pool().begin().await?;
+        let new_cred = match req.credential {
+            Some(inline) => {
+                self.insert_inline_credential_tx(&mut tx, &new_name, inline)
+                    .await?
+            }
+            None => cred_id_opt.unwrap_or(existing.credential_id),
+        };
+
         sqlx::query(
             "UPDATE assets
              SET name = ?, host = ?, port = ?, credential_id = ?, proxy_chain_json = ?, tags_json = ?, updated_at = ?
@@ -718,9 +854,11 @@ impl SshRouterService for SshRouterInner {
         .bind(&tags_json)
         .bind(now)
         .bind(asset_id)
-        .execute(lease.0.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| BastionError::Conflict(format!("update asset failed: {e}")))?;
+
+        tx.commit().await?;
 
         // 资产变更后驱逐其作为跳板节点的缓存连接
         self.hop_pool.retain(|k, _| k.asset_id != asset_id);

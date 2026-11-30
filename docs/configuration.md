@@ -29,7 +29,7 @@
 | `--env-file <FILE>` | 无 | 启动前加载的环境变量文件（如 `data/secrets.env`）；支持 `#` 注释、空行、可选 `export ` 前缀以及单/双引号 |
 | `--service` | `false` | 以 OS 服务模式运行（Linux 监听 `SIGTERM` 并向 systemd `NOTIFY_SOCKET` 上报 `READY=1`/`STOPPING=1`；Windows 进入 SCM 调度器） |
 | `--service-name <NAME>` | `SSHWard` | Windows SCM 模式下使用的服务名 |
-| `-V`, `--version` | — | 输出当前版本号（如 `sshward 0.2.1`） |
+| `-V`, `--version` | — | 输出当前版本号（如 `sshward 0.3.0`） |
 | `service install` | — | 注册系统服务（Linux 默认安装至 `/etc/systemd/system/sshward.service`，加 `--user` 安装至 `~/.config/systemd/user/`；Windows 通过 `sc.exe` 注册为自动启动且失败自动重启的原生服务） |
 | `service uninstall` | — | 停止并卸载已注册的系统服务 |
 | `service status` | — | 查询系统服务运行状态（`systemctl status` / `sc.exe query`） |

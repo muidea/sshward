@@ -172,12 +172,38 @@ pub struct DecryptedCredential {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineCredentialInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub auth_type: AuthType,
+    pub username: String,
+    pub secret: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealedCredentialRecord {
+    pub id: String,
+    pub name: String,
+    pub auth_type: AuthType,
+    pub username: String,
+    pub key_version: i64,
+    pub dek_enc: Vec<u8>,
+    pub payload_enc: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAssetRequest {
     pub name: String,
     pub host: String,
     #[serde(default = "default_ssh_port")]
     pub port: u16,
-    pub credential_id: String,
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    #[serde(default)]
+    pub credential: Option<InlineCredentialInput>,
     #[serde(default)]
     pub proxy_chain: Vec<String>,
     #[serde(default)]
@@ -190,6 +216,8 @@ pub struct UpdateAssetRequest {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub credential_id: Option<String>,
+    #[serde(default)]
+    pub credential: Option<InlineCredentialInput>,
     pub proxy_chain: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
 }

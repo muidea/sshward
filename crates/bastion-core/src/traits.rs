@@ -4,8 +4,9 @@ use crate::model::{
     ActiveSessionInfo, AssetSummary, AuditEventRecord, AuditQuery, AuditSettings, AuditStreamFrame,
     AuthClaims, ChangePasswordRequest, CreateAssetRequest, CreateCredentialRequest,
     CreateUserRequest, CreateUserResponse, CredentialSummary, DecryptedCredential, GrantEntry,
-    LoginRequest, LoginResponse, SessionAuditRecord, SftpEntry, TicketResponse, UpdateAssetRequest,
-    UpdateCredentialRequest, UpdateUserRequest, UserPublic, UserRole, WsTicketData,
+    LoginRequest, LoginResponse, SealedCredentialRecord, SessionAuditRecord, SftpEntry,
+    TicketResponse, UpdateAssetRequest, UpdateCredentialRequest, UpdateUserRequest, UserPublic,
+    UserRole, WsTicketData,
 };
 use async_trait::async_trait;
 use modorch::TaskScheduler;
@@ -73,6 +74,10 @@ pub trait VaultService: Send + Sync {
     async fn list_grants(&self, user_id: &str) -> BastionResult<Vec<GrantEntry>>;
     async fn update_grants(&self, user_id: &str, grants: Vec<GrantEntry>) -> BastionResult<()>;
 
+    fn seal_credential(
+        &self,
+        req: CreateCredentialRequest,
+    ) -> BastionResult<SealedCredentialRecord>;
     async fn create_credential(
         &self,
         req: CreateCredentialRequest,

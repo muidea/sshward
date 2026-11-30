@@ -72,6 +72,7 @@ const state = {
   playerRaw: false,
 
   editingHops: [],
+  assetCredMode: "existing",
   editingGrantsUserId: null,
   tempGrants: {},
   deferredInstallPrompt: null,
@@ -1450,6 +1451,33 @@ function renderHopBuilder() {
   });
 }
 
+function resetAssetInlineCredFields() {
+  $("asset-cred-kind").value = "password";
+  $("asset-cred-username").value = "";
+  $("asset-cred-password").value = "";
+  $("asset-cred-private-key").value = "";
+  $("asset-cred-passphrase").value = "";
+  $("asset-cred-name").value = "";
+}
+
+function syncAssetInlineCredTypeUi() {
+  const kind = $("asset-cred-kind").value;
+  const isPassword = kind === "password";
+  $("asset-cred-password-group").classList.toggle("hidden", !isPassword);
+  $("asset-cred-key-group").classList.toggle("hidden", isPassword);
+  $("asset-cred-passphrase-group").classList.toggle("hidden", isPassword);
+}
+
+function setAssetCredMode(mode) {
+  const next = mode === "inline" ? "inline" : "existing";
+  state.assetCredMode = next;
+  document.querySelectorAll("[data-asset-cred-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.assetCredMode === next);
+  });
+  $("asset-cred-existing-panel").classList.toggle("hidden", next !== "existing");
+  $("asset-cred-inline-panel").classList.toggle("hidden", next !== "inline");
+}
+
 function openAssetDrawer(assetId = null) {
   const asset = assetId ? getAsset(assetId) : null;
   $("drawer-asset-title").textContent = asset ? `编辑资产 — ${asset.name}` : "新建 SSH 资产";
@@ -1462,8 +1490,11 @@ function openAssetDrawer(assetId = null) {
     ? state.credentials.map((c) =>
         `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.username)} · ${escapeHtml(c.auth_type)} · v${c.version})</option>`
       ).join("")
-    : `<option value="">请先在“凭证保险库”创建凭证</option>`;
+    : `<option value="">暂无已有凭证，可切换至“直接填写凭证”</option>`;
   if (asset) $("asset-cred-select").value = asset.credential_id;
+  resetAssetInlineCredFields();
+  syncAssetInlineCredTypeUi();
+  setAssetCredMode(!asset && state.credentials.length === 0 ? "inline" : "existing");
   state.editingHops = asset ? [...(asset.proxy_chain || [])] : [];
   renderHopBuilder();
   openDrawer("drawer-asset");
@@ -2455,6 +2486,10 @@ function bindEvents() {
 
   // Assets Drawer
   $("btn-new-asset").onclick = () => openAssetDrawer(null);
+  document.querySelectorAll("[data-asset-cred-mode]").forEach((btn) => {
+    btn.onclick = () => setAssetCredMode(btn.dataset.assetCredMode);
+  });
+  $("asset-cred-kind").onchange = syncAssetInlineCredTypeUi;
   $("btn-add-hop").onclick = () => {
     const hopId = $("asset-add-hop-select").value;
     if (!hopId) return;
@@ -2471,29 +2506,74 @@ function bindEvents() {
     const id = $("asset-edit-id").value;
     const name = $("asset-name").value.trim();
     const host = $("asset-host").value.trim();
-    const port = Number($("asset-port").value) || 22;
-    const credential_id = $("asset-cred-select").value;
+    const port = Number($("asset-port").value);
     const tags = $("asset-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
-    if (!name || !host || !credential_id) {
-      showToast("请完整填写资产名称、主机地址并选择凭证", "danger");
+    if (!name || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      showToast("请完整填写资产名称、主机地址和有效端口 (1-65535)", "danger");
       return;
     }
+
+    const payload = {
+      name,
+      host,
+      port,
+      proxy_chain: state.editingHops,
+      tags,
+    };
+
+    if (state.assetCredMode === "inline") {
+      const auth_type = $("asset-cred-kind").value;
+      const username = $("asset-cred-username").value.trim();
+      const credName = $("asset-cred-name").value.trim();
+      const secret = auth_type === "password"
+        ? $("asset-cred-password").value
+        : $("asset-cred-private-key").value;
+      const passphrase = auth_type === "private_key"
+        ? ($("asset-cred-passphrase").value || null)
+        : null;
+      const secretMissing = auth_type === "password" ? !secret : !secret.trim();
+      if (!username || secretMissing) {
+        showToast(
+          auth_type === "password"
+            ? "请填写 SSH 登录用户名与登录密码"
+            : "请填写 SSH 登录用户名与私钥 PEM 内容",
+          "danger",
+        );
+        return;
+      }
+      payload.credential = {
+        name: credName || null,
+        auth_type,
+        username,
+        secret,
+        passphrase,
+      };
+    } else {
+      const credential_id = $("asset-cred-select").value;
+      if (!credential_id) {
+        showToast("请选择已有凭证，或切换至“直接填写凭证”", "danger");
+        return;
+      }
+      payload.credential_id = credential_id;
+    }
+
     try {
       if (id) {
         await api(`/api/v1/assets/${encodeURIComponent(id)}`, {
           method: "PUT",
-          body: JSON.stringify({ name, host, port, credential_id, proxy_chain: state.editingHops, tags }),
+          body: JSON.stringify(payload),
         });
         showToast(`已更新资产 ${name}`, "success");
       } else {
         await api("/api/v1/assets", {
           method: "POST",
-          body: JSON.stringify({ name, host, port, credential_id, proxy_chain: state.editingHops, tags }),
+          body: JSON.stringify(payload),
         });
         showToast(`已创建资产 ${name}`, "success");
       }
+      resetAssetInlineCredFields();
       closeAllOverlays();
-      await loadAssets();
+      await Promise.all([loadCredentials(), loadAssets()]);
     } catch (err) {
       showToast(`保存资产失败: ${err.message}`, "danger");
     }

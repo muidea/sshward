@@ -2,8 +2,8 @@ use bastion_core::config::BastionConfig;
 use bastion_core::model::{
     AssetSummary, AuditEventRecord, AuditSettings, AuditSettingsResponse, AuthType,
     CreateAssetRequest, CreateCredentialRequest, CreateUserRequest, CredentialSummary, GrantEntry,
-    LoginResponse, SessionAuditRecord, TicketResponse, UpdateCredentialRequest,
-    UpdateGrantsRequest, UserRole,
+    InlineCredentialInput, LoginResponse, SessionAuditRecord, TicketResponse, UpdateAssetRequest,
+    UpdateCredentialRequest, UpdateGrantsRequest, UserRole,
 };
 use futures::{SinkExt, StreamExt};
 use modorch::ShutdownOptions;
@@ -159,7 +159,8 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
             name: "dmz-jump".into(),
             host: "10.0.0.1".into(),
             port: 22,
-            credential_id: cred.id.clone(),
+            credential_id: Some(cred.id.clone()),
+            credential: None,
             proxy_chain: vec![],
             tags: vec!["dmz".into()],
         })
@@ -179,7 +180,8 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
             name: "prod-db".into(),
             host: "10.0.1.50".into(),
             port: 22,
-            credential_id: cred.id.clone(),
+            credential_id: Some(cred.id.clone()),
+            credential: None,
             proxy_chain: vec![jump.id.clone()],
             tags: vec!["db".into()],
         })
@@ -800,7 +802,8 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
             name: "mock-sshd".into(),
             host: ssh_addr.ip().to_string(),
             port: ssh_addr.port(),
-            credential_id: cred.id.clone(),
+            credential_id: Some(cred.id.clone()),
+            credential: None,
             proxy_chain: vec![],
             tags: vec![],
         })
@@ -1135,6 +1138,391 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     assert_eq!(cast_404.status(), 404);
 
     // 9. 关闭 Mock SSHD 并验证应用检查式停机完全排空
+    sshd_handle.shutdown("test complete".into());
+    let _ = sshd_task.await;
+
+    handle
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.health().pending.operations, 0);
+    assert_eq!(handle.task_metrics().tasks, 0);
+}
+
+#[tokio::test]
+async fn create_and_update_asset_with_inline_credentials() {
+    // 1. 启动进程内 Mock SSHD
+    let ssh_inputs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let ssh_resizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let mut mock_srv = MockSshServer {
+        received_inputs: ssh_inputs,
+        resizes: ssh_resizes,
+    };
+    let ssh_cfg = Arc::new(russh::server::Config {
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap(),
+        ],
+        ..Default::default()
+    });
+    let (sshd_tx, sshd_rx) = tokio::sync::oneshot::channel();
+    let sshd_task = tokio::spawn(async move {
+        let running_sshd = mock_srv.run_on_socket(ssh_cfg, &ssh_listener);
+        let _ = sshd_tx.send(running_sshd.handle());
+        let _ = running_sshd.await;
+    });
+    let sshd_handle = sshd_rx.await.unwrap();
+
+    // 2. 启动 sshward 实例
+    let tmp = TempDir::new().unwrap();
+    let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config =
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
+    bastion_config.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config.server.trusted_proxies = vec![];
+    bastion_config.storage.sqlite_path = tmp.path().join("sshward.db").to_string_lossy().into();
+    bastion_config.audit.storage_dir = tmp.path().join("recordings").to_string_lossy().into();
+
+    let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
+    let handle = build_application(BuildOptions {
+        app_config,
+        bastion_config,
+        override_master_key: Some("inline-master-key-32-chars-min!".into()),
+        override_jwt_secret: Some("inline-jwt-secret-32-chars-min!".into()),
+        addr_sink: Some(addr_sink.clone()),
+    })
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+
+    let http_addr = addr_sink.lock().unwrap().unwrap();
+    let base = format!("http://{http_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let login_resp: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "admin", "password": "Admin@123456" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login_resp.token;
+
+    // 3. 直接填写 Password 凭证创建资产（不传 credential.name，由后端自动命名）
+    let asset1: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "inline-box".into(),
+            host: ssh_addr.ip().to_string(),
+            port: ssh_addr.port(),
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "mock-ssh-pass".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec!["inline".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let creds_after_1: Vec<CredentialSummary> = client
+        .get(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(creds_after_1.len(), 1);
+    assert_eq!(creds_after_1[0].id, asset1.credential_id);
+    assert_eq!(creds_after_1[0].name, "inline-box-ops");
+    assert_eq!(creds_after_1[0].auth_type, AuthType::Password);
+    assert_eq!(creds_after_1[0].username, "ops");
+
+    // 使用内联凭证创建的资产建立实际 WebSocket SSH 会话，验证密码加密/解密端到端可用
+    let ticket: TicketResponse = client
+        .post(format!("{base}/api/v1/sessions/ticket"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "asset_id": asset1.id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_url = format!(
+        "ws://{http_addr}/ws/terminal/{}?ticket={}",
+        asset1.id, ticket.ticket
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut connected_ok = false;
+    while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+        .await
+        .unwrap()
+    {
+        if let WsMsg::Text(txt) = msg
+            && txt.contains("\"connected\"")
+        {
+            connected_ok = true;
+            break;
+        }
+    }
+    assert!(connected_ok, "inline credential asset must connect via SSH");
+    let _ = ws_stream.close(None).await;
+
+    // 4. 创建第二台资产并显式指定自定义凭证名称
+    let asset2: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "inline-custom".into(),
+            host: "10.0.0.2".into(),
+            port: 2222,
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: Some("custom-vault-name".into()),
+                auth_type: AuthType::Password,
+                username: "deploy".into(),
+                secret: "deploy-pass".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let creds_after_2: Vec<CredentialSummary> = client
+        .get(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(creds_after_2.len(), 2);
+    assert!(
+        creds_after_2
+            .iter()
+            .any(|c| c.id == asset2.credential_id && c.name == "custom-vault-name")
+    );
+
+    // 5. 参数互斥与非空校验（均返回 400）
+    let both_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "bad-both".into(),
+            host: "10.0.0.3".into(),
+            port: 22,
+            credential_id: Some(asset1.credential_id.clone()),
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "p".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both_res.status(), 400);
+
+    let neither_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "bad-neither".into(),
+            host: "10.0.0.4".into(),
+            port: 22,
+            credential_id: None,
+            credential: None,
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neither_res.status(), 400);
+
+    let empty_user_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "bad-empty-user".into(),
+            host: "10.0.0.5".into(),
+            port: 22,
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "   ".into(),
+                secret: "secret".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_user_res.status(), 400);
+
+    let empty_secret_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "bad-empty-secret".into(),
+            host: "10.0.0.6".into(),
+            port: 22,
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_secret_res.status(), 400);
+
+    // 6. 原子性回滚验证：资产重名冲突 (409) 时，内联凭证不得残留孤儿记录
+    let conflict_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "inline-box".into(), // 与 asset1 重名
+            host: "10.0.0.7".into(),
+            port: 22,
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: Some("orphan-should-rollback".into()),
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "secret".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), 409);
+
+    let creds_after_conflict: Vec<CredentialSummary> = client
+        .get(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(creds_after_conflict.len(), 2);
+    assert!(
+        !creds_after_conflict
+            .iter()
+            .any(|c| c.name == "orphan-should-rollback")
+    );
+
+    // 7. 编辑已有资产时切换为直接填写 PrivateKey 凭证（同资产名+用户名自动生成唯一后缀）
+    let updated_asset1: AssetSummary = client
+        .put(format!("{base}/api/v1/assets/{}", asset1.id))
+        .bearer_auth(&token)
+        .json(&UpdateAssetRequest {
+            name: None,
+            host: None,
+            port: None,
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::PrivateKey,
+                username: "ops".into(),
+                secret:
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----"
+                        .into(),
+                passphrase: Some("key-pass".into()),
+            }),
+            proxy_chain: None,
+            tags: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(updated_asset1.credential_id, asset1.credential_id);
+
+    let creds_after_update: Vec<CredentialSummary> = client
+        .get(format!("{base}/api/v1/credentials"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(creds_after_update.len(), 3);
+    let new_key_cred = creds_after_update
+        .iter()
+        .find(|c| c.id == updated_asset1.credential_id)
+        .expect("new inline credential must exist");
+    assert_eq!(new_key_cred.auth_type, AuthType::PrivateKey);
+    assert!(new_key_cred.name.starts_with("inline-box-ops-"));
+
+    // 8. 关闭 Mock SSHD 与检查式停机
     sshd_handle.shutdown("test complete".into());
     let _ = sshd_task.await;
 

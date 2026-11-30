@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bastion_core::model::{
     AuthClaims, AuthType, ChangePasswordRequest, CreateCredentialRequest, CreateUserRequest,
     CreateUserResponse, CredentialSecretPayload, CredentialSummary, DecryptedCredential,
-    GrantEntry, LoginRequest, LoginResponse, TicketResponse, UpdateCredentialRequest,
-    UpdateUserRequest, UserPublic, UserRole, WsTicketData,
+    GrantEntry, LoginRequest, LoginResponse, SealedCredentialRecord, TicketResponse,
+    UpdateCredentialRequest, UpdateUserRequest, UserPublic, UserRole, WsTicketData,
 };
 use bastion_core::traits::{ConfigServiceRef, SqliteServiceRef, VaultService, VaultServiceRef};
 use bastion_core::{BastionError, BastionResult};
@@ -616,11 +616,36 @@ impl VaultService for AuthVaultInner {
         Ok(())
     }
 
-    async fn create_credential(
+    fn seal_credential(
         &self,
         req: CreateCredentialRequest,
-        _tasks: &TaskScheduler,
-    ) -> BastionResult<CredentialSummary> {
+    ) -> BastionResult<SealedCredentialRecord> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(BastionError::BadRequest(
+                "credential name must be non-empty".into(),
+            ));
+        }
+        let username = req.username.trim().to_string();
+        if username.is_empty() {
+            return Err(BastionError::BadRequest(
+                "credential username must be non-empty".into(),
+            ));
+        }
+        let secret_empty = match req.auth_type {
+            AuthType::Password => req.secret.is_empty(),
+            AuthType::PrivateKey => req.secret.trim().is_empty(),
+        };
+        if secret_empty {
+            return Err(BastionError::BadRequest(
+                "credential secret must be non-empty".into(),
+            ));
+        }
+        let passphrase = match req.auth_type {
+            AuthType::Password => None,
+            AuthType::PrivateKey => req.passphrase.filter(|p| !p.is_empty()),
+        };
+
         let cred_id = Uuid::new_v4().to_string();
         let mut dek = [0u8; 32];
         rand::rng().fill_bytes(&mut dek);
@@ -630,7 +655,7 @@ impl VaultService for AuthVaultInner {
 
         let payload = CredentialSecretPayload {
             secret: req.secret,
-            passphrase: req.passphrase,
+            passphrase,
         };
         let mut payload_json = serde_json::to_vec(&payload)
             .map_err(|e| BastionError::Crypto(format!("serialize payload failed: {e}")))?;
@@ -639,33 +664,50 @@ impl VaultService for AuthVaultInner {
         payload_json.zeroize();
         dek.zeroize();
 
-        let now = Utc::now().timestamp();
+        Ok(SealedCredentialRecord {
+            id: cred_id,
+            name,
+            auth_type: req.auth_type,
+            username,
+            key_version: self.key_version,
+            dek_enc,
+            payload_enc,
+            created_at: Utc::now().timestamp(),
+        })
+    }
+
+    async fn create_credential(
+        &self,
+        req: CreateCredentialRequest,
+        _tasks: &TaskScheduler,
+    ) -> BastionResult<CredentialSummary> {
+        let sealed = self.seal_credential(req)?;
         let lease = self.sqlite.acquire()?;
         sqlx::query(
             "INSERT INTO credentials (id, name, auth_type, username, key_version, dek_enc, payload_enc, version, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
         )
-        .bind(&cred_id)
-        .bind(&req.name)
-        .bind(req.auth_type.as_str())
-        .bind(&req.username)
-        .bind(self.key_version)
-        .bind(&dek_enc)
-        .bind(&payload_enc)
-        .bind(now)
-        .bind(now)
+        .bind(&sealed.id)
+        .bind(&sealed.name)
+        .bind(sealed.auth_type.as_str())
+        .bind(&sealed.username)
+        .bind(sealed.key_version)
+        .bind(&sealed.dek_enc)
+        .bind(&sealed.payload_enc)
+        .bind(sealed.created_at)
+        .bind(sealed.created_at)
         .execute(lease.0.pool())
         .await
         .map_err(|e| BastionError::Conflict(format!("create credential failed: {e}")))?;
 
         Ok(CredentialSummary {
-            id: cred_id,
-            name: req.name,
-            auth_type: req.auth_type,
-            username: req.username,
-            key_version: self.key_version,
+            id: sealed.id,
+            name: sealed.name,
+            auth_type: sealed.auth_type,
+            username: sealed.username,
+            key_version: sealed.key_version,
             version: 1,
-            created_at: now,
+            created_at: sealed.created_at,
         })
     }
 

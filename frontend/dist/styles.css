@@ -1432,6 +1432,22 @@ input:focus, select:focus, textarea:focus {
   border-radius: var(--radius-sm);
 }
 
+.inline-cred-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.form-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 .jump-builder-hop {
   display: flex;
   align-items: center;

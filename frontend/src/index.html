@@ -390,7 +390,7 @@
             <div class="panel-header">
               <div>
                 <div class="panel-title">SSH 资产与 ProxyJump 拓扑</div>
-                <div style="font-size:12px; color:var(--text-muted);">通过凭证下拉选择与可视化跳板链编排管理目标主机</div>
+                <div style="font-size:12px; color:var(--text-muted);">支持直接填写登录凭证或复用保险库凭证，可视化编排跳板链</div>
               </div>
               <button class="btn btn-primary btn-sm" id="btn-new-asset">+ 新建资产</button>
             </div>
@@ -559,8 +559,48 @@
         <input type="text" id="asset-tags" placeholder="prod,postgres" />
       </div>
       <div class="form-group">
-        <label class="form-label">绑定保险库凭证</label>
-        <select id="asset-cred-select"></select>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <label class="form-label">登录凭证</label>
+          <div class="subtabs">
+            <button type="button" class="subtab-btn active" data-asset-cred-mode="existing">选择已有凭证</button>
+            <button type="button" class="subtab-btn" data-asset-cred-mode="inline">直接填写凭证</button>
+          </div>
+        </div>
+        <div id="asset-cred-existing-panel">
+          <select id="asset-cred-select"></select>
+        </div>
+        <div id="asset-cred-inline-panel" class="inline-cred-box hidden">
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">认证方式</label>
+              <select id="asset-cred-kind">
+                <option value="password">Password (口令认证)</option>
+                <option value="private_key">SSH Private Key (私钥公钥认证)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">SSH 登录用户名</label>
+              <input type="text" id="asset-cred-username" class="mono" placeholder="例如 root 或 ops" />
+            </div>
+          </div>
+          <div class="form-group" id="asset-cred-password-group">
+            <label class="form-label">SSH 登录密码</label>
+            <input type="password" id="asset-cred-password" autocomplete="new-password" placeholder="输入远端 SSH 登录密码" />
+          </div>
+          <div class="form-group hidden" id="asset-cred-key-group">
+            <label class="form-label">私钥 PEM 内容</label>
+            <textarea id="asset-cred-private-key" rows="4" class="mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY----- ..."></textarea>
+          </div>
+          <div class="form-group hidden" id="asset-cred-passphrase-group">
+            <label class="form-label">私钥 Passphrase（可选）</label>
+            <input type="password" id="asset-cred-passphrase" autocomplete="new-password" placeholder="无口令保护则留空" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">凭证名称（可选）</label>
+            <input type="text" id="asset-cred-name" placeholder="留空将自动命名（如 资产名-用户名）" />
+          </div>
+          <div class="form-hint">凭证将自动使用独立 DEK (AES-256-GCM) 信封加密存入保险库，后续可在“凭证管理”中复用或轮换。</div>
+        </div>
       </div>
       <div class="form-group">
         <label class="form-label">ProxyJump 有序跳板链路</label>
