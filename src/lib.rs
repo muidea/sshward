@@ -11,7 +11,9 @@ use mod_terminal_proxy::TerminalProxyFactory;
 use modorch::config::CompositionConfig;
 use modorch::{Application, ApplicationBuilder, ExecutionResources, FrameworkResult};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 pub struct BuildOptions {
     pub app_config: CompositionConfig,
@@ -19,6 +21,8 @@ pub struct BuildOptions {
     pub override_master_key: Option<String>,
     pub override_jwt_secret: Option<String>,
     pub addr_sink: Option<Arc<Mutex<Option<SocketAddr>>>>,
+    pub restart_trigger: Option<Arc<Notify>>,
+    pub update_target_exe_override: Option<PathBuf>,
 }
 
 pub fn build_application(opts: BuildOptions) -> FrameworkResult<Application> {
@@ -40,10 +44,16 @@ pub fn build_application(opts: BuildOptions) -> FrameworkResult<Application> {
         (Some(mk), Some(jwt)) => AuthVaultFactory::with_secrets(mk, jwt),
         _ => AuthVaultFactory::default(),
     };
-    let http_factory = match opts.addr_sink {
+    let mut http_factory = match opts.addr_sink {
         Some(sink) => HttpIngressFactory::with_addr_sink(sink),
         None => HttpIngressFactory::default(),
     };
+    if let Some(trigger) = opts.restart_trigger {
+        http_factory = http_factory.with_restart_trigger(trigger);
+    }
+    if let Some(target_exe) = opts.update_target_exe_override {
+        http_factory = http_factory.with_update_target_exe(target_exe);
+    }
 
     builder
         .register_initiator(ConfigStoreFactory::from_config(opts.bastion_config))?

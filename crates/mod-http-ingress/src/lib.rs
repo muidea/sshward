@@ -1,3 +1,5 @@
+mod updater;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade};
@@ -30,14 +32,17 @@ use modorch::{ComponentConfig, Destination, MessageOptions, PublishPolicy, TaskS
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::Notify;
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
+use updater::Updater;
 
 #[derive(RustEmbed)]
 #[folder = "../../frontend/dist"]
@@ -46,13 +51,27 @@ struct FrontendAssets;
 #[derive(Clone, Default)]
 pub struct HttpIngressFactory {
     addr_sink: Option<Arc<Mutex<Option<SocketAddr>>>>,
+    restart_trigger: Option<Arc<Notify>>,
+    update_target_exe: Option<PathBuf>,
 }
 
 impl HttpIngressFactory {
     pub fn with_addr_sink(addr_sink: Arc<Mutex<Option<SocketAddr>>>) -> Self {
         Self {
             addr_sink: Some(addr_sink),
+            restart_trigger: None,
+            update_target_exe: None,
         }
+    }
+
+    pub fn with_restart_trigger(mut self, trigger: Arc<Notify>) -> Self {
+        self.restart_trigger = Some(trigger);
+        self
+    }
+
+    pub fn with_update_target_exe(mut self, target: PathBuf) -> Self {
+        self.update_target_exe = Some(target);
+        self
     }
 }
 
@@ -72,6 +91,8 @@ impl ModuleFactory for HttpIngressFactory {
     fn create(&self, _: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
         Ok(Box::new(HttpIngressModule {
             addr_sink: self.addr_sink.clone(),
+            restart_trigger: self.restart_trigger.clone(),
+            update_target_exe: self.update_target_exe.clone(),
             bound_socket: None,
             config: None,
             sqlite: None,
@@ -91,12 +112,15 @@ struct AppState {
     sessions: ServiceHandle<SessionRegistryServiceRef>,
     router: ServiceHandle<SshRouterServiceRef>,
     sftp: ServiceHandle<SftpServiceRef>,
+    updater: Arc<Updater>,
     event_hub: EventHub,
     tasks: TaskScheduler,
 }
 
 struct HttpIngressModule {
     addr_sink: Option<Arc<Mutex<Option<SocketAddr>>>>,
+    restart_trigger: Option<Arc<Notify>>,
+    update_target_exe: Option<PathBuf>,
     bound_socket: Option<TcpSocket>,
     config: Option<ServiceHandle<ConfigServiceRef>>,
     sqlite: Option<ServiceHandle<SqliteServiceRef>>,
@@ -192,13 +216,23 @@ impl Module for HttpIngressModule {
             )
         };
 
+        let config = self.config.clone().unwrap();
+        let sessions = self.sessions.clone().unwrap();
+        let updater = Arc::new(Updater::new(
+            config.clone(),
+            sessions.clone(),
+            self.restart_trigger.clone(),
+            self.update_target_exe.clone(),
+        ));
+
         let state = AppState {
-            config: self.config.clone().unwrap(),
+            config,
             sqlite: self.sqlite.clone().unwrap(),
             vault: self.vault.clone().unwrap(),
-            sessions: self.sessions.clone().unwrap(),
+            sessions,
             router: self.router.clone().unwrap(),
             sftp: self.sftp.clone().unwrap(),
+            updater,
             event_hub: ctx.event_hub.clone(),
             tasks: ctx.tasks.clone(),
         };
@@ -312,6 +346,9 @@ fn build_router(state: AppState, max_upload_bytes: usize, allowed_origins: &[Str
             "/api/v1/security/rules",
             get(list_rules_handler).put(reload_rules_handler),
         )
+        .route("/api/v1/system/update/check", get(check_update_handler))
+        .route("/api/v1/system/update/status", get(update_status_handler))
+        .route("/api/v1/system/update/apply", post(apply_update_handler))
         .route("/api/v1/sftp/{asset_id}/ls", get(sftp_ls_handler))
         .route(
             "/api/v1/sftp/{asset_id}/upload",
@@ -420,7 +457,10 @@ fn require_admin(claims: &AuthClaims) -> BastionResult<()> {
 }
 
 async fn healthz() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn login_handler(
@@ -848,6 +888,39 @@ async fn update_audit_settings_handler(
         retention_days: req.retention_days,
         purged_files,
     }))
+}
+
+async fn check_update_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate(&headers, &state).await?;
+    require_admin(&claims)?;
+    Ok(Json(state.updater.check_update().await?))
+}
+
+async fn update_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate(&headers, &state).await?;
+    require_admin(&claims)?;
+    Ok(Json(state.updater.current_status()))
+}
+
+async fn apply_update_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate(&headers, &state).await?;
+    require_admin(&claims)?;
+    let ip = client_ip_from(&headers, peer, &state);
+    let status = state
+        .updater
+        .start_update(claims.sub, ip, &state.tasks)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 async fn download_cast_handler(

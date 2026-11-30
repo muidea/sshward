@@ -167,6 +167,88 @@ pub async fn wait_for_shutdown_signal() -> Result<()> {
     }
 }
 
+/// 启动时清理上一次在线更新遗留的 `.old` 临时旧二进制（Windows 场景）
+pub fn cleanup_old_update_artifacts(exe_path: &Path) {
+    let mut old_os = exe_path.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_path = PathBuf::from(old_os);
+    if old_path.exists() {
+        let _ = std::fs::remove_file(&old_path);
+    }
+}
+
+/// 校验服务名仅包含安全字符，防止在服务管理命令拼接中出现注入
+pub fn validate_service_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        bail!("invalid service name '{name}': only [A-Za-z0-9_.-] allowed");
+    }
+    Ok(())
+}
+
+/// 优雅停机完成后执行跨平台自重启
+pub fn trigger_self_restart(
+    service_mode: bool,
+    service_name: &str,
+    exe_path: &Path,
+    initial_cwd: &Path,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = service_name;
+        let is_systemd =
+            service_mode || std::env::var_os("NOTIFY_SOCKET").is_some_and(|v| !v.is_empty());
+        if is_systemd {
+            tracing::info!("exiting with status 75 so systemd restarts the updated binary");
+            std::process::exit(75);
+        }
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        tracing::info!(exe = %exe_path.display(), cwd = %initial_cwd.display(), "re-execing updated binary");
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(exe_path)
+            .args(&args)
+            .current_dir(initial_cwd)
+            .exec();
+        bail!(
+            "failed to exec updated binary {}: {err}",
+            exe_path.display()
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if service_mode {
+            validate_service_name(service_name)?;
+            let cmd_line = format!(
+                "for /L %i in (1,1,5) do (ping 127.0.0.1 -n 3 >NUL & sc.exe start \"{}\" >NUL 2>&1 && exit /b 0)",
+                service_name
+            );
+            tracing::info!(service = %service_name, "scheduling delayed Windows service restart");
+            Command::new("cmd.exe")
+                .args(["/C", &cmd_line])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .context("failed to spawn delayed Windows service restart helper")?;
+            return Ok(());
+        }
+
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        tracing::info!(exe = %exe_path.display(), cwd = %initial_cwd.display(), "spawning updated binary for standalone restart");
+        Command::new(exe_path)
+            .args(&args)
+            .current_dir(initial_cwd)
+            .spawn()
+            .with_context(|| format!("failed to spawn updated binary {}", exe_path.display()))?;
+        Ok(())
+    }
+}
+
 /// 生成 hardened systemd unit 文件内容
 pub fn render_systemd_unit(paths: &ServicePaths) -> String {
     let mut exec_parts = vec![
@@ -249,6 +331,7 @@ fn run_systemctl(user_scope: bool, args: &[&str]) -> Result<()> {
 }
 
 pub fn install_service(paths: &ServicePaths) -> Result<()> {
+    validate_service_name(&paths.service_name)?;
     #[cfg(unix)]
     {
         let unit_path = systemd_unit_path(&paths.service_name, paths.user_scope)?;
@@ -304,6 +387,9 @@ pub fn install_service(paths: &ServicePaths) -> Result<()> {
                 "restart/5000/restart/10000/restart/30000",
             ])
             .status();
+        let _ = Command::new("sc.exe")
+            .args(["failureflag", &paths.service_name, "1"])
+            .status();
         println!(
             "Windows service '{}' installed. Start with: sc.exe start {}",
             paths.service_name, paths.service_name
@@ -313,6 +399,7 @@ pub fn install_service(paths: &ServicePaths) -> Result<()> {
 }
 
 pub fn uninstall_service(service_name: &str, user_scope: bool) -> Result<()> {
+    validate_service_name(service_name)?;
     #[cfg(unix)]
     {
         let unit_name = format!("{service_name}.service");
@@ -344,6 +431,7 @@ pub fn uninstall_service(service_name: &str, user_scope: bool) -> Result<()> {
 }
 
 pub fn service_status(service_name: &str, user_scope: bool) -> Result<()> {
+    validate_service_name(service_name)?;
     #[cfg(unix)]
     {
         let unit_name = format!("{service_name}.service");
@@ -647,5 +735,14 @@ mod tests {
             bin,
             r#""C:\sshward\sshward.exe" --windows-service --service-name "SSHWard" --work-dir "C:\sshward" --app-config "config\application.toml" --config "config\sshward.toml" --env-file "C:\sshward\data\secrets.env""#
         );
+    }
+
+    #[test]
+    fn validate_service_name_rejects_shell_metacharacters() {
+        assert!(validate_service_name("SSHWard").is_ok());
+        assert!(validate_service_name("sshward-prod_01.svc").is_ok());
+        assert!(validate_service_name("").is_err());
+        assert!(validate_service_name("SSHWard\" & calc").is_err());
+        assert!(validate_service_name("svc name").is_err());
     }
 }

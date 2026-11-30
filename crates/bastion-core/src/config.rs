@@ -12,6 +12,8 @@ pub struct BastionConfig {
     pub sftp: SftpConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +95,32 @@ pub struct SftpConfig {
 pub struct SecurityConfig {
     #[serde(default)]
     pub command_rules: Vec<CommandRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_github_repo")]
+    pub github_repo: String,
+    #[serde(default = "default_api_base_url")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub include_prerelease: bool,
+    #[serde(default = "default_update_timeout_sec")]
+    pub timeout_sec: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            github_repo: default_github_repo(),
+            api_base_url: default_api_base_url(),
+            include_prerelease: false,
+            timeout_sec: default_update_timeout_sec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,4 +239,13 @@ fn default_sftp_idle_sec() -> u64 {
 }
 fn default_block_action() -> String {
     "block".to_string()
+}
+fn default_github_repo() -> String {
+    "muidea/sshward".to_string()
+}
+fn default_api_base_url() -> String {
+    "https://api.github.com".to_string()
+}
+fn default_update_timeout_sec() -> u64 {
+    120
 }

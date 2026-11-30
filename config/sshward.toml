@@ -53,3 +53,10 @@ action = "block"
 name = "block-fork-bomb"
 pattern = ':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'
 action = "block"
+
+[update]
+enabled = true
+github_repo = "muidea/sshward"
+api_base_url = "https://api.github.com"
+include_prerelease = false
+timeout_sec = 120

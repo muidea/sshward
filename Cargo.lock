@@ -288,7 +288,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bastion-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "mod-audit-recorder"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bastion-core",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "mod-auth-vault"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "mod-config-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1806,28 +1806,35 @@ dependencies = [
 
 [[package]]
 name = "mod-http-ingress"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
  "bastion-core",
  "bytes",
  "chrono",
+ "flate2",
  "futures",
+ "hex",
  "mod-terminal-proxy",
  "modorch",
+ "reqwest",
  "rust-embed",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower-http",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "mod-session-registry"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bastion-core",
@@ -1840,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "mod-sftp-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bastion-core",
@@ -1859,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "mod-sqlite-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bastion-core",
@@ -1873,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ssh-router"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1891,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "mod-terminal-proxy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3349,13 +3356,15 @@ dependencies = [
 
 [[package]]
 name = "sshward"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
  "bastion-core",
  "clap",
+ "flate2",
  "futures",
+ "hex",
  "mod-audit-recorder",
  "mod-auth-vault",
  "mod-config-store",
@@ -3370,6 +3379,7 @@ dependencies = [
  "reqwest",
  "russh",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",

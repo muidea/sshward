@@ -7,6 +7,8 @@ use modorch::ShutdownOptions;
 use modorch::config::CompositionConfig;
 use sshward::{BuildOptions, build_application};
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -86,9 +88,10 @@ fn default_service_name(custom: Option<String>) -> String {
 fn run_gateway(
     app_config_path: PathBuf,
     config_path: PathBuf,
+    target_exe: PathBuf,
     ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
     external_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<()> {
+) -> Result<bool> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -98,6 +101,7 @@ fn run_gateway(
         let app_config = CompositionConfig::parse(&app_toml)?;
         let bastion_config = BastionConfig::load_from_file(&config_path)?;
         let grace_period = app_config.grace_period();
+        let restart_trigger = Arc::new(Notify::new());
 
         let app = build_application(BuildOptions {
             app_config,
@@ -105,6 +109,8 @@ fn run_gateway(
             override_master_key: None,
             override_jwt_secret: None,
             addr_sink: None,
+            restart_trigger: Some(restart_trigger.clone()),
+            update_target_exe_override: Some(target_exe),
         })?;
 
         let handle = app.start().await?;
@@ -114,20 +120,31 @@ fn run_gateway(
         }
         tracing::info!("sshward started and ready");
 
-        match external_shutdown {
+        let restart_requested = match external_shutdown {
             Some(rx) => {
                 tokio::select! {
-                    _ = rx => {}
-                    _ = service::wait_for_shutdown_signal() => {}
+                    _ = rx => false,
+                    _ = service::wait_for_shutdown_signal() => false,
+                    _ = restart_trigger.notified() => true,
                 }
             }
             None => {
-                service::wait_for_shutdown_signal().await?;
+                tokio::select! {
+                    res = service::wait_for_shutdown_signal() => {
+                        res?;
+                        false
+                    }
+                    _ = restart_trigger.notified() => true,
+                }
             }
-        }
+        };
 
         service::notify_systemd("STOPPING=1");
-        tracing::info!("shutdown signal received, draining...");
+        if restart_requested {
+            tracing::info!("online update restart triggered, draining...");
+        } else {
+            tracing::info!("shutdown signal received, draining...");
+        }
 
         let receipt = handle
             .shutdown_checked(ShutdownOptions {
@@ -135,7 +152,7 @@ fn run_gateway(
             })
             .await?;
         tracing::info!(?receipt, "sshward stopped");
-        Ok(())
+        Ok(restart_requested)
     })
 }
 
@@ -143,6 +160,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let is_win_service = cfg!(windows) && (cli.service || cli.windows_service);
+    let initial_exe = std::env::current_exe()?;
+    let initial_cwd = std::env::current_dir()?;
     if let Some(work_dir) = &cli.work_dir
         && let Err(err) = std::env::set_current_dir(work_dir)
     {
@@ -211,14 +230,32 @@ fn main() -> Result<()> {
         )
         .init();
 
+    service::cleanup_old_update_artifacts(&initial_exe);
+
     #[cfg(windows)]
     if cli.service || cli.windows_service {
         let app_cfg = cli.app_config.clone();
         let cfg = cli.config.clone();
+        let svc_name = cli.service_name.clone();
+        let exe_for_svc = initial_exe.clone();
         return service::run_windows_service(&cli.service_name, move |ready_tx, shutdown_rx| {
-            run_gateway(app_cfg, cfg, Some(ready_tx), Some(shutdown_rx))
+            let restart = run_gateway(
+                app_cfg,
+                cfg,
+                exe_for_svc.clone(),
+                Some(ready_tx),
+                Some(shutdown_rx),
+            )?;
+            if restart {
+                service::trigger_self_restart(true, &svc_name, &exe_for_svc, &initial_cwd)?;
+            }
+            Ok(())
         });
     }
 
-    run_gateway(cli.app_config, cli.config, None, None)
+    let restart = run_gateway(cli.app_config, cli.config, initial_exe.clone(), None, None)?;
+    if restart {
+        service::trigger_self_restart(cli.service, &cli.service_name, &initial_exe, &initial_cwd)?;
+    }
+    Ok(())
 }

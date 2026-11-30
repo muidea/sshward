@@ -29,7 +29,7 @@
 | `--env-file <FILE>` | 无 | 启动前加载的环境变量文件（如 `data/secrets.env`）；支持 `#` 注释、空行、可选 `export ` 前缀以及单/双引号 |
 | `--service` | `false` | 以 OS 服务模式运行（Linux 监听 `SIGTERM` 并向 systemd `NOTIFY_SOCKET` 上报 `READY=1`/`STOPPING=1`；Windows 进入 SCM 调度器） |
 | `--service-name <NAME>` | `SSHWard` | Windows SCM 模式下使用的服务名 |
-| `-V`, `--version` | — | 输出当前版本号（如 `sshward 0.3.0`） |
+| `-V`, `--version` | — | 输出当前版本号（如 `sshward 0.4.0`） |
 | `service install` | — | 注册系统服务（Linux 默认安装至 `/etc/systemd/system/sshward.service`，加 `--user` 安装至 `~/.config/systemd/user/`；Windows 通过 `sc.exe` 注册为自动启动且失败自动重启的原生服务） |
 | `service uninstall` | — | 停止并卸载已注册的系统服务 |
 | `service status` | — | 查询系统服务运行状态（`systemctl status` / `sc.exe query`） |
@@ -52,6 +52,7 @@
 | `SSHWARD_VAULT_MASTER_KEY` | **必需** | 强随机口令 / 32 字节以上随机串 | 凭证库 `Argon2id + AES-256-GCM` 信封加密主密钥（变量名由 `[server].master_key_env` 指定）。**与已入库凭证强绑定，严禁丢失或随意更换** |
 | `SSHWARD_INIT_ADMIN_USER` | 可选 | `admin` | 仅当首次启动且数据库 `users` 表为空时用于创建初始管理员用户名 |
 | `SSHWARD_INIT_ADMIN_PASSWORD` | 可选 | `Admin@123456` | 仅当首次空库初始化时生效；生产环境强烈建议在首次启动前显式设置强密码，并在登录后及时修改 |
+| `SSHWARD_GITHUB_TOKEN` | 可选 | `ghp_...` | 在线版本更新请求 GitHub Releases API 时使用的 Bearer Token，可避免匿名调用触发 GitHub 速率限制（`403 rate limit`）或用于私有镜像仓 |
 | `RUST_LOG` | 可选 | `info` | 日志过滤级别（遵循 `tracing_subscriber::EnvFilter` 语法，如 `info`、`debug`、`sshward=debug,mod_ssh_router=debug`） |
 | `NOTIFY_SOCKET` | 系统注入 | — | Linux systemd `Type=notify` 自动注入的 Unix Socket 路径，无需手动配置 |
 
@@ -133,6 +134,18 @@ action = "block"
 - `name`：规则标识名称（显示在阻断提示、沙盒测试及安全事件详情中）。
 - `pattern`：Rust 正则表达式，建议用 TOML 单引号字面量 `'...'` 避免双重转义。
 - `action`：当前固定为 `"block"`。
+
+### 4.7 `[update]` Web 端在线版本更新
+
+控制管理员通过 Web UI「检查更新」与在线自更新行为（下载 GitHub Releases 归档、`SHA256SUMS.txt` 校验、替换二进制并触发服务自重启）：
+
+| 配置项 | 类型 | 代码默认值 | `config/sshward.toml` 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | `true` | 是否允许通过 Web UI 执行在线检查与自更新；设为 `false` 时将禁用更新入口 |
+| `github_repo` | String | `"muidea/sshward"` | `"muidea/sshward"` | 目标 GitHub 仓库（`owner/repo` 格式） |
+| `api_base_url` | String | `"https://api.github.com"` | `"https://api.github.com"` | GitHub Releases API 根地址（可替换为内网镜像或代理地址） |
+| `include_prerelease` | bool | `false` | `false` | 是否包含预发布版本（`prerelease`） |
+| `timeout_sec` | u64 | `120` | `120` | 下载版本元信息与发行包归档的总请求超时（秒，内部限制在 `10..=600` 秒） |
 
 ---
 

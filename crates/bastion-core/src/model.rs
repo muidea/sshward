@@ -373,6 +373,48 @@ pub struct AuditSettingsResponse {
     pub purged_files: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Restarting,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub phase: UpdatePhase,
+    pub message: String,
+    pub target_version: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResponse {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_tag: Option<String>,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub platform: String,
+    pub can_self_update: bool,
+    pub cannot_update_reason: Option<String>,
+    pub status: UpdateStatus,
+}
+
 /// Remove `.cast` files under `dir` whose modification time exceeds `retention`.
 pub async fn purge_expired_cast_files(
     dir: &std::path::Path,

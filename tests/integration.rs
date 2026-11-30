@@ -3,7 +3,8 @@ use bastion_core::model::{
     AssetSummary, AuditEventRecord, AuditSettings, AuditSettingsResponse, AuthType,
     CreateAssetRequest, CreateCredentialRequest, CreateUserRequest, CredentialSummary, GrantEntry,
     InlineCredentialInput, LoginResponse, SessionAuditRecord, TicketResponse, UpdateAssetRequest,
-    UpdateCredentialRequest, UpdateGrantsRequest, UserRole,
+    UpdateCheckResponse, UpdateCredentialRequest, UpdateGrantsRequest, UpdatePhase, UpdateStatus,
+    UserRole,
 };
 use futures::{SinkExt, StreamExt};
 use modorch::ShutdownOptions;
@@ -38,6 +39,8 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
         override_master_key: Some("test-master-key-32-chars-minimum!".into()),
         override_jwt_secret: Some("test-jwt-secret-32-chars-minimum!".into()),
         addr_sink: Some(addr_sink.clone()),
+        restart_trigger: None,
+        update_target_exe_override: None,
     })
     .unwrap();
 
@@ -56,6 +59,9 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
     // 1. 健康检查与 Chrome App (PWA) 静态资产检查
     let hz = client.get(format!("{base}/healthz")).send().await.unwrap();
     assert_eq!(hz.status(), 200);
+    let hz_json: serde_json::Value = hz.json().await.unwrap();
+    assert_eq!(hz_json["status"], "ok");
+    assert_eq!(hz_json["version"], env!("CARGO_PKG_VERSION"));
 
     let manifest_resp = client
         .get(format!("{base}/manifest.webmanifest"))
@@ -530,6 +536,8 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
         override_master_key: Some("test-master-key-32-chars-minimum!".into()),
         override_jwt_secret: Some("test-jwt-secret-32-chars-minimum!".into()),
         addr_sink: Some(addr_sink_2.clone()),
+        restart_trigger: None,
+        update_target_exe_override: None,
     })
     .unwrap();
     let handle_2 = app_2.start().await.unwrap();
@@ -692,6 +700,8 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
         override_master_key: Some("e2e-master-key-32-chars-minimum!".into()),
         override_jwt_secret: Some("e2e-jwt-secret-32-chars-minimum!".into()),
         addr_sink: Some(addr_sink.clone()),
+        restart_trigger: None,
+        update_target_exe_override: None,
     })
     .unwrap()
     .start()
@@ -1197,6 +1207,8 @@ async fn create_and_update_asset_with_inline_credentials() {
         override_master_key: Some("inline-master-key-32-chars-min!".into()),
         override_jwt_secret: Some("inline-jwt-secret-32-chars-min!".into()),
         addr_sink: Some(addr_sink.clone()),
+        restart_trigger: None,
+        update_target_exe_override: None,
     })
     .unwrap()
     .start()
@@ -1526,6 +1538,352 @@ async fn create_and_update_asset_with_inline_credentials() {
     sshd_handle.shutdown("test complete".into());
     let _ = sshd_task.await;
 
+    handle
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.health().pending.operations, 0);
+    assert_eq!(handle.task_metrics().tasks, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn online_update_check_verify_apply_and_restart_trigger() {
+    use axum::Router;
+    use axum::extract::State as AxumState;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    fn build_single_tar_gz(entry_path: &str, data: &[u8]) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        let mut hdr = [0u8; 512];
+        let name_bytes = entry_path.as_bytes();
+        hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let csum_str = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_str.as_bytes());
+
+        tar_buf.extend_from_slice(&hdr);
+        tar_buf.extend_from_slice(data);
+        let rem = (512 - (data.len() % 512)) % 512;
+        tar_buf.resize(tar_buf.len() + rem, 0);
+        tar_buf.resize(tar_buf.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar_buf).unwrap();
+        enc.finish().unwrap()
+    }
+
+    let platform_label = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("macos", "aarch64") => "macos-aarch64",
+        ("macos", "x86_64") => "macos-x86_64",
+        _ => return,
+    };
+    let asset_name = format!("sshward-v99.0.0-{platform_label}.tar.gz");
+    let new_script = b"#!/bin/sh\necho \"sshward 99.0.0\"\n";
+    let archive_bytes = build_single_tar_gz(
+        &format!("sshward-v99.0.0-{platform_label}/sshward"),
+        new_script,
+    );
+    let valid_sha256 = hex::encode(Sha256::digest(&archive_bytes));
+
+    #[derive(Clone)]
+    struct MockReleaseState {
+        base_url: String,
+        asset_name: String,
+        archive_bytes: Vec<u8>,
+        valid_sha256: String,
+        tamper_hash: Arc<AtomicBool>,
+    }
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    let tamper_flag = Arc::new(AtomicBool::new(true));
+
+    let mock_state = MockReleaseState {
+        base_url: mock_base.clone(),
+        asset_name: asset_name.clone(),
+        archive_bytes: archive_bytes.clone(),
+        valid_sha256: valid_sha256.clone(),
+        tamper_hash: tamper_flag.clone(),
+    };
+
+    let mock_router = Router::new()
+        .route(
+            "/repos/test/sshward/releases/latest",
+            get(|AxumState(st): AxumState<MockReleaseState>| async move {
+                axum::Json(serde_json::json!({
+                    "tag_name": "v99.0.0",
+                    "name": "SSHWard v99.0.0",
+                    "body": "Mock release notes for v99.0.0",
+                    "published_at": "2026-11-30T00:00:00Z",
+                    "html_url": format!("{}/releases/v99.0.0", st.base_url),
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": st.asset_name,
+                            "browser_download_url": format!("{}/download/{}", st.base_url, st.asset_name),
+                            "size": st.archive_bytes.len() as u64,
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": format!("{}/download/SHA256SUMS.txt", st.base_url),
+                            "size": 128u64,
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/download/SHA256SUMS.txt",
+            get(|AxumState(st): AxumState<MockReleaseState>| async move {
+                let hash = if st.tamper_hash.load(Ordering::SeqCst) {
+                    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+                } else {
+                    st.valid_sha256.clone()
+                };
+                format!("{hash}  {}\n", st.asset_name)
+            }),
+        )
+        .route(
+            "/download/{name}",
+            get(
+                |AxumState(st): AxumState<MockReleaseState>,
+                 axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    if name == st.asset_name {
+                        (StatusCode::OK, st.archive_bytes).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                },
+            ),
+        )
+        .with_state(mock_state);
+
+    use axum::response::IntoResponse;
+    let mock_srv_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    // 启动 sshward，指向临时假目标可执行文件
+    let tmp = TempDir::new().unwrap();
+    let target_exe = tmp.path().join("sshward");
+    std::fs::write(&target_exe, b"#!/bin/sh\necho \"sshward 0.3.0\"\n").unwrap();
+    std::fs::set_permissions(&target_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config =
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
+    bastion_config.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config.storage.sqlite_path = tmp.path().join("sshward.db").to_string_lossy().into();
+    bastion_config.audit.storage_dir = tmp.path().join("recordings").to_string_lossy().into();
+    bastion_config.update.enabled = true;
+    bastion_config.update.github_repo = "test/sshward".into();
+    bastion_config.update.api_base_url = mock_base;
+
+    let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
+    let restart_trigger = Arc::new(Notify::new());
+    let handle = build_application(BuildOptions {
+        app_config,
+        bastion_config,
+        override_master_key: Some("update-master-key-32-chars-min!".into()),
+        override_jwt_secret: Some("update-jwt-secret-32-chars-min!".into()),
+        addr_sink: Some(addr_sink.clone()),
+        restart_trigger: Some(restart_trigger.clone()),
+        update_target_exe_override: Some(target_exe.clone()),
+    })
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+
+    let http_addr = addr_sink.lock().unwrap().unwrap();
+    let base = format!("http://{http_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let login_resp: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "admin", "password": "Admin@123456" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = login_resp.token;
+
+    // 创建普通用户验证权限隔离 (403)
+    client
+        .post(format!("{base}/api/v1/users"))
+        .bearer_auth(&admin_token)
+        .json(&CreateUserRequest {
+            username: "op-update".into(),
+            password: "OperatorPass123".into(),
+            role: UserRole::Operator,
+            enable_totp: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let op_login: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "op-update", "password": "OperatorPass123" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let op_check = client
+        .get(format!("{base}/api/v1/system/update/check"))
+        .bearer_auth(&op_login.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_check.status(), 403);
+    let op_apply = client
+        .post(format!("{base}/api/v1/system/update/apply"))
+        .bearer_auth(&op_login.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_apply.status(), 403);
+
+    // 管理员检查更新
+    let check_resp: UpdateCheckResponse = client
+        .get(format!("{base}/api/v1/system/update/check"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(check_resp.update_available);
+    assert!(check_resp.can_self_update);
+    assert_eq!(check_resp.latest_version.as_deref(), Some("99.0.0"));
+    assert_eq!(check_resp.asset_name.as_deref(), Some(asset_name.as_str()));
+
+    // 1) 篡改 SHA-256 时必须拒绝替换且不得触发重启
+    let apply_bad = client
+        .post(format!("{base}/api/v1/system/update/apply"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_bad.status(), 202);
+
+    let mut bad_status: Option<UpdateStatus> = None;
+    for _ in 0..40 {
+        let st: UpdateStatus = client
+            .get(format!("{base}/api/v1/system/update/status"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st.phase == UpdatePhase::Failed {
+            bad_status = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let bad_st = bad_status.expect("tampered sha256 update must fail");
+    assert!(
+        bad_st
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("mismatch"))
+    );
+    let orig_out = std::process::Command::new(&target_exe).output().unwrap();
+    assert!(String::from_utf8_lossy(&orig_out.stdout).contains("0.3.0"));
+
+    // 2) 恢复正确 SHA-256 后触发在线更新 -> 验证替换为新二进制、生成备份、记录审计事件、触发重启信号
+    tamper_flag.store(false, Ordering::SeqCst);
+    let apply_ok = client
+        .post(format!("{base}/api/v1/system/update/apply"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_ok.status(), 202);
+
+    tokio::time::timeout(Duration::from_secs(5), restart_trigger.notified())
+        .await
+        .expect("restart_trigger must fire after successful update");
+
+    let final_st: UpdateStatus = client
+        .get(format!("{base}/api/v1/system/update/status"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_st.phase, UpdatePhase::Restarting);
+
+    let updated_out = std::process::Command::new(&target_exe).output().unwrap();
+    assert!(String::from_utf8_lossy(&updated_out.stdout).contains("sshward 99.0.0"));
+    assert!(tmp.path().join("sshward.bak").exists());
+
+    let events: Vec<AuditEventRecord> = client
+        .get(format!("{base}/api/v1/audits/events"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(events.iter().any(|e| e.event_type == "system_update"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "system_update_failed")
+    );
+
+    mock_srv_task.abort();
     handle
         .shutdown_checked(ShutdownOptions {
             timeout: Duration::from_secs(5),

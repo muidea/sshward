@@ -76,6 +76,13 @@ const state = {
   editingGrantsUserId: null,
   tempGrants: {},
   deferredInstallPrompt: null,
+
+  appVersion: "",
+  updateInfo: null,
+  updatePollTimer: null,
+  updateRestartPollTimer: null,
+  updateSawDisconnect: false,
+  updateModalLocked: false,
 };
 
 const viewMeta = {
@@ -123,6 +130,16 @@ function showToast(msg, variant = "info") {
 function forceLogout(reason) {
   state.token = "";
   state.currentUser = null;
+  state.updateModalLocked = false;
+  if (state.updatePollTimer) {
+    clearInterval(state.updatePollTimer);
+    state.updatePollTimer = null;
+  }
+  if (state.updateRestartPollTimer) {
+    clearInterval(state.updateRestartPollTimer);
+    state.updateRestartPollTimer = null;
+  }
+  closeAllOverlays();
   localStorage.removeItem("sshward_token");
   for (const rt of state.terminals.values()) {
     try { rt.ws?.close(); } catch (_) {}
@@ -316,8 +333,13 @@ async function refreshCurrentView() {
 
 /* Overlays */
 function closeAllOverlays() {
+  if (state.updateModalLocked) return;
   $("backdrop").classList.remove("open");
   document.querySelectorAll(".slide-drawer, .modal").forEach((el) => el.classList.remove("open"));
+  if (state.updatePollTimer) {
+    clearInterval(state.updatePollTimer);
+    state.updatePollTimer = null;
+  }
 }
 
 function openDrawer(id) {
@@ -1836,6 +1858,257 @@ function renderCmdkList() {
   });
 }
 
+/* Online Self-Update */
+const UPDATE_PHASE_LABELS = {
+  idle: "空闲",
+  checking: "正在检查更新...",
+  downloading: "正在下载发行包...",
+  verifying: "正在校验 SHA-256...",
+  extracting: "正在解压可执行文件...",
+  installing: "正在校验并原子替换...",
+  restarting: "正在等待服务重启...",
+  failed: "更新失败",
+};
+
+function isActiveUpdatePhase(phase) {
+  return ["checking", "downloading", "verifying", "extracting", "installing", "restarting"].includes(phase);
+}
+
+async function fetchHealthzVersion() {
+  try {
+    const resp = await fetch("/healthz", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data?.version) {
+      state.appVersion = String(data.version);
+      const verEl = $("sidebar-version");
+      if (verEl) verEl.textContent = `v${state.appVersion}`;
+    }
+  } catch (_) {}
+}
+
+function updateTopbarUpdateButton() {
+  const btn = $("btn-check-update");
+  if (!btn) return;
+  if (state.updateInfo?.update_available && state.updateInfo?.latest_version) {
+    btn.textContent = `⬆ 发现新版本 v${state.updateInfo.latest_version}`;
+    btn.classList.add("btn-update-available");
+  } else {
+    btn.textContent = "⬆ 检查更新";
+    btn.classList.remove("btn-update-available");
+  }
+}
+
+function setUpdateModalLocked(locked) {
+  state.updateModalLocked = locked;
+  $("btn-update-close").disabled = locked;
+  $("btn-update-modal-x").disabled = locked;
+  $("btn-update-recheck").disabled = locked;
+}
+
+function renderUpdateProgress(status) {
+  const panel = $("update-progress-panel");
+  const errBox = $("update-error-box");
+  if (!status || status.phase === "idle") {
+    panel.classList.add("hidden");
+    errBox.classList.add("hidden");
+    setUpdateModalLocked(false);
+    return;
+  }
+
+  panel.classList.remove("hidden");
+  const active = isActiveUpdatePhase(status.phase);
+  setUpdateModalLocked(active);
+
+  $("update-phase-label").textContent = UPDATE_PHASE_LABELS[status.phase] || status.phase;
+  $("update-status-message").textContent = status.message || "-";
+
+  const dl = Number(status.downloaded_bytes || 0);
+  const total = status.total_bytes ? Number(status.total_bytes) : null;
+  let pct = 0;
+  if (status.phase === "checking") pct = 8;
+  else if (status.phase === "downloading") {
+    pct = total && total > 0 ? Math.min(72, Math.max(12, Math.round((dl / total) * 70))) : 35;
+  } else if (status.phase === "verifying") pct = 78;
+  else if (status.phase === "extracting") pct = 86;
+  else if (status.phase === "installing") pct = 94;
+  else if (status.phase === "restarting") pct = 100;
+  else if (status.phase === "failed") pct = 100;
+
+  $("update-progress-fill").style.width = `${pct}%`;
+  $("update-bytes-label").textContent = total
+    ? `${formatBytes(dl)} / ${formatBytes(total)}`
+    : (dl > 0 ? formatBytes(dl) : "-");
+
+  if (status.error) {
+    errBox.textContent = status.error;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+
+  if (active) {
+    $("btn-update-apply").disabled = true;
+  }
+}
+
+function renderUpdateModal() {
+  const info = state.updateInfo;
+  if (!info) return;
+
+  $("update-current-ver").textContent = `v${info.current_version}`;
+  $("update-latest-ver").textContent = info.latest_version ? `v${info.latest_version}` : "-";
+  $("update-platform").textContent = info.platform || "-";
+
+  const pill = $("update-avail-pill");
+  if (info.update_available) {
+    pill.textContent = "有新版本";
+    pill.className = "pill pill-green";
+  } else if (info.latest_version) {
+    pill.textContent = "已是最新";
+    pill.className = "pill pill-accent";
+  } else {
+    pill.textContent = "未知";
+    pill.className = "pill";
+  }
+
+  const metaParts = [];
+  if (info.asset_name) metaParts.push(info.asset_name);
+  if (info.asset_size) metaParts.push(formatBytes(info.asset_size));
+  if (info.published_at) metaParts.push(new Date(info.published_at).toLocaleString());
+  $("update-meta-row").textContent = metaParts.join(" · ") || "-";
+
+  $("update-notes-body").textContent = (info.release_notes || "").trim() || "该发行版未提供更新日志。";
+  const link = $("update-release-link");
+  if (info.release_url && /^https:\/\//i.test(info.release_url)) {
+    link.href = info.release_url;
+    link.classList.remove("hidden");
+  } else {
+    link.href = "#";
+    link.classList.add("hidden");
+  }
+
+  const warnBox = $("update-warn-box");
+  if (info.cannot_update_reason) {
+    warnBox.textContent = info.cannot_update_reason;
+    warnBox.classList.remove("hidden");
+  } else {
+    warnBox.classList.add("hidden");
+  }
+
+  const active = isActiveUpdatePhase(info.status?.phase);
+  $("btn-update-apply").disabled = active || !(info.update_available && info.can_self_update);
+  renderUpdateProgress(info.status);
+}
+
+async function checkForUpdates({ silent = false } = {}) {
+  if (!silent) {
+    $("update-notes-body").textContent = "正在连接发布服务器检查最新版本...";
+    $("update-warn-box").classList.add("hidden");
+    $("btn-update-apply").disabled = true;
+  }
+  try {
+    const info = await api("/api/v1/system/update/check");
+    state.updateInfo = info;
+    updateTopbarUpdateButton();
+    if (!silent) renderUpdateModal();
+    if (isActiveUpdatePhase(info.status?.phase)) {
+      startUpdatePolling();
+    }
+    return info;
+  } catch (err) {
+    if (!silent) {
+      $("update-notes-body").textContent = `检查更新失败: ${err.message}`;
+      showToast(`检查更新失败: ${err.message}`, "danger");
+    }
+    return null;
+  }
+}
+
+function startRestartReconnectPoll(targetVersion) {
+  if (state.updateRestartPollTimer) return;
+  const previousVersion = state.appVersion || state.updateInfo?.current_version || "";
+  state.updateSawDisconnect = false;
+  let attempts = 0;
+
+  state.updateRestartPollTimer = setInterval(async () => {
+    attempts += 1;
+    if (attempts > 60) {
+      clearInterval(state.updateRestartPollTimer);
+      state.updateRestartPollTimer = null;
+      setUpdateModalLocked(false);
+      $("update-error-box").textContent = "等待服务重启超时，请手动刷新页面或检查服务端状态。";
+      $("update-error-box").classList.remove("hidden");
+      return;
+    }
+    try {
+      const resp = await fetch("/healthz", { cache: "no-store" });
+      if (!resp.ok) {
+        state.updateSawDisconnect = true;
+        return;
+      }
+      const data = await resp.json();
+      const newVer = data?.version ? String(data.version) : "";
+      if ((newVer && newVer !== previousVersion) || (state.updateSawDisconnect && attempts >= 2)) {
+        clearInterval(state.updateRestartPollTimer);
+        state.updateRestartPollTimer = null;
+        setUpdateModalLocked(false);
+        showToast(`SSHWard 已更新至 v${targetVersion || newVer || "新版本"}，即将刷新页面`, "success");
+        setTimeout(() => window.location.reload(), 600);
+      }
+    } catch (_) {
+      state.updateSawDisconnect = true;
+    }
+  }, 1500);
+}
+
+function startUpdatePolling() {
+  if (state.updatePollTimer) return;
+  state.updatePollTimer = setInterval(async () => {
+    try {
+      const resp = await fetch("/api/v1/system/update/status", {
+        headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        if (resp.status >= 500) {
+          clearInterval(state.updatePollTimer);
+          state.updatePollTimer = null;
+          startRestartReconnectPoll(state.updateInfo?.latest_version || "");
+        }
+        return;
+      }
+      const status = await resp.json();
+      if (state.updateInfo) state.updateInfo.status = status;
+      renderUpdateProgress(status);
+
+      if (status.phase === "restarting") {
+        clearInterval(state.updatePollTimer);
+        state.updatePollTimer = null;
+        startRestartReconnectPoll(status.target_version || state.updateInfo?.latest_version || "");
+      } else if (status.phase === "failed" || status.phase === "idle") {
+        clearInterval(state.updatePollTimer);
+        state.updatePollTimer = null;
+        if (state.updateInfo) {
+          $("btn-update-apply").disabled = !(state.updateInfo.update_available && state.updateInfo.can_self_update);
+        }
+      }
+    } catch (_) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+      $("update-phase-label").textContent = "服务正在重启，等待重新上线...";
+      $("update-status-message").textContent = "正在探测 /healthz 接口，服务恢复后将自动刷新页面。";
+      startRestartReconnectPoll(state.updateInfo?.latest_version || "");
+    }
+  }, 1000);
+}
+
+async function openUpdateModal() {
+  $("update-current-ver").textContent = state.appVersion ? `v${state.appVersion}` : "-";
+  openModal("modal-update");
+  await checkForUpdates({ silent: false });
+}
+
 /* Console Bootstrap */
 async function enterConsole(user) {
   state.currentUser = user;
@@ -1852,10 +2125,12 @@ async function enterConsole(user) {
   $("sidebar-username").textContent = user.username;
   $("sidebar-role-text").textContent = `${isAdmin ? "Admin" : "Operator"} · ${user.totp_enabled ? "TOTP 2FA 已启用" : "密码登录"}`;
 
+  fetchHealthzVersion();
   applyLayoutPanels();
   await switchView("workbench");
   if (isAdmin) {
     Promise.all([loadSessions(), loadAuditEvents()]).catch(() => {});
+    checkForUpdates({ silent: true }).catch(() => {});
   }
 }
 
@@ -1937,6 +2212,25 @@ function bindEvents() {
   $("btn-theme-menu").onclick = (e) => {
     e.stopPropagation();
     $("theme-popover").classList.toggle("hidden");
+  };
+  $("btn-check-update").onclick = () => openUpdateModal();
+  $("btn-update-recheck").onclick = () => checkForUpdates({ silent: false });
+  $("btn-update-close").onclick = closeAllOverlays;
+  $("btn-update-modal-x").onclick = closeAllOverlays;
+  $("btn-update-apply").onclick = async () => {
+    try {
+      $("btn-update-apply").disabled = true;
+      const status = await api("/api/v1/system/update/apply", { method: "POST" });
+      if (state.updateInfo) state.updateInfo.status = status;
+      renderUpdateProgress(status);
+      startUpdatePolling();
+    } catch (err) {
+      setUpdateModalLocked(false);
+      if (state.updateInfo) {
+        $("btn-update-apply").disabled = !(state.updateInfo.update_available && state.updateInfo.can_self_update);
+      }
+      showToast(`启动在线更新失败: ${err.message}`, "danger");
+    }
   };
   document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
     btn.onclick = () => applyTheme(btn.dataset.themeMode, state.themeAccent);
