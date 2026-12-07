@@ -157,6 +157,17 @@ impl SerialHandler for AlertHandler {
             .bind(evt.created_at)
             .execute(lease.0.pool())
             .await;
+
+            if evt.event_type == "command_blocked"
+                && let Some(sid) = evt.session_id.as_deref()
+            {
+                let _ = sqlx::query(
+                    "UPDATE session_audits SET blocked_count = blocked_count + 1 WHERE id = ?",
+                )
+                .bind(sid)
+                .execute(lease.0.pool())
+                .await;
+            }
         }
         Ok(Arc::new(()))
     }

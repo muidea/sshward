@@ -189,10 +189,10 @@
                 <span class="pill" id="wb-conn-badge">未连接</span>
                 <span class="pill" id="wb-tofu-badge">TOFU</span>
                 <span class="pill" id="wb-tui-badge">TUI 旁路: 待机</span>
-                <span class="pill pill-red" id="wb-blocked-badge">已阻断 0 次</span>
+                <span class="pill" id="wb-blocked-badge">已阻断 0 次</span>
                 <button class="btn btn-sm" id="btn-term-copy" title="复制终端选中内容（无选中时复制全部） Ctrl+Shift+C">📋 复制</button>
                 <button class="btn btn-sm" id="btn-term-paste" title="从剪贴板粘贴到终端 Ctrl+Shift+V">📥 粘贴</button>
-                <button class="btn btn-sm" id="btn-term-ctrlc" title="发送 Ctrl+C (\x03)">^C</button>
+                <button class="btn btn-sm" id="btn-term-ctrlc" title="发送 Ctrl+C 中断信号">^C</button>
                 <button class="btn btn-sm btn-toggle-active" id="btn-toggle-suggest" title="切换命令输入联想模式（浮窗 / 仅行内 / 关），→ / Alt+Enter 采纳，Tab 归还远端">✨ 联想: 浮窗</button>
                 <button class="btn btn-sm" id="btn-term-reconnect" title="重新连接当前标签页">重连</button>
                 <button class="btn btn-sm btn-danger" id="btn-term-disconnect" title="断开当前终端">断开</button>
@@ -246,7 +246,7 @@
             <div class="kpi-card">
               <div class="kpi-label">最近审计拦截总计</div>
               <div class="kpi-value" style="color:var(--red);" id="kpi-blocked-total">0</div>
-              <div class="kpi-hint">CommandFilter 实时注入 \x03</div>
+              <div class="kpi-hint">高危命令实时阻断（自动发送 Ctrl+C 中断）</div>
             </div>
           </div>
 
@@ -478,7 +478,7 @@
                 <div class="panel-title">实时命令沙盒演练 (Dry-Run Tester)</div>
                 <div style="font-size:12px; color:var(--text-muted);">按 <span class="mono">; &amp;&amp; || |</span> 拆分子命令并匹配当前拦截规则</div>
               </div>
-              <button class="btn btn-primary btn-sm" id="btn-hot-reload-rules">↻ 保存并热更新 (rules/reloaded)</button>
+              <button class="btn btn-primary btn-sm" id="btn-hot-reload-rules">↻ 保存并热更新规则</button>
             </div>
             <div class="panel-body" style="display:flex; flex-direction:column; gap:10px;">
               <input type="text" id="sandbox-cmd-input" class="mono" value="echo ok && rm -rf /var/lib/postgresql" placeholder="输入待检测命令..." />
@@ -488,7 +488,7 @@
 
           <div class="panel">
             <div class="panel-header">
-              <div class="panel-title">command_rules 高危拦截规则列表</div>
+              <div class="panel-title">高危命令拦截规则列表</div>
               <button class="btn btn-sm" id="btn-add-rule">+ 添加规则</button>
             </div>
             <div style="overflow-x:auto;">
@@ -756,14 +756,14 @@
       <span class="mono" style="font-size:11.5px; color:var(--text-secondary);" id="paste-modal-meta">0 行 · 0 字符</span>
     </div>
     <div class="modal-body">
-      <div class="callout">多行脚本或剪贴板确认窗口：发送前仍会经过后端 CommandFilter 逐段安全审计。</div>
+      <div class="callout">多行脚本或剪贴板确认窗口：发送前仍会经过高危命令规则逐段安全审计。</div>
       <div class="form-group">
         <label class="form-label">粘贴内容（可在发送前二次编辑）</label>
         <textarea id="paste-modal-text" rows="8" class="mono" placeholder="按 Ctrl+V / ⌘V 粘贴单行或多行命令..."></textarea>
       </div>
       <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-secondary); cursor:pointer;">
         <input type="checkbox" id="paste-append-enter" style="width:auto;" />
-        <span>发送末尾追加回车执行（\r）</span>
+        <span>发送末尾追加回车执行</span>
       </label>
     </div>
     <div class="modal-footer">

@@ -108,6 +108,7 @@ const state = {
   updateInfo: null,
   updatePollTimer: null,
   updateRestartPollTimer: null,
+  blockRefreshTimer: null,
   updateSawDisconnect: false,
   updateModalLocked: false,
 };
@@ -119,7 +120,7 @@ const viewMeta = {
   assets: ["资产管理", "可视化 ProxyJump 跳板链编排、凭证绑定与 TOFU 指纹管理"],
   vault: ["凭证管理", "KEK/DEK 信封加密存储，支持类型切换与密钥轮换"],
   users: ["用户权限", "按资产勾选 SSH 登录与 SFTP 权限，禁用账号立即吊销 JWT"],
-  rules: ["安全规则", "实时 Dry-Run 分词预检并支持向 terminal-proxy 热更新下发"],
+  rules: ["安全规则", "实时分词预检，支持保存后热更新生效"],
 };
 
 function applyTheme(mode, accent) {
@@ -165,6 +166,10 @@ function forceLogout(reason) {
   if (state.updateRestartPollTimer) {
     clearInterval(state.updateRestartPollTimer);
     state.updateRestartPollTimer = null;
+  }
+  if (state.blockRefreshTimer) {
+    clearTimeout(state.blockRefreshTimer);
+    state.blockRefreshTimer = null;
   }
   closeAllOverlays();
   localStorage.removeItem("sshward_token");
@@ -626,10 +631,25 @@ async function connectTerminalWs(assetId) {
         }
       } else {
         const chunk = decoder.decode(ev.data, { stream: true });
-        if (chunk.includes("[SSHWARD BLOCKED]")) {
-          rt.blockedCount += 1;
+        const blockedHits = countBlockedMarkers(chunk);
+        if (blockedHits > 0) {
+          rt.blockedCount += blockedHits;
           resetInputLineState(rt, { clearSensitive: true });
-          showToast(`${asset.name} 触发实时高危命令阻断`, "danger");
+          showToast(
+            blockedHits > 1
+              ? `${asset.name} 触发 ${blockedHits} 次实时高危命令阻断`
+              : `${asset.name} 触发实时高危命令阻断`,
+            "danger",
+          );
+          if (state.currentUser?.role === "admin") {
+            clearTimeout(state.blockRefreshTimer);
+            state.blockRefreshTimer = setTimeout(() => {
+              state.blockRefreshTimer = null;
+              if (state.token && state.currentUser?.role === "admin") {
+                Promise.all([loadSessions(), loadAuditEvents()]).catch(() => {});
+              }
+            }, 250);
+          }
         }
         rt.buffer.feed(chunk);
         rt.tuiMode = rt.buffer.altScreen;
@@ -1398,7 +1418,9 @@ function flushTerminalRender(rt) {
   const tuiBadge = $("wb-tui-badge");
   tuiBadge.className = `pill ${rt.tuiMode ? "pill-purple" : ""}`;
   tuiBadge.textContent = rt.tuiMode ? "TUI 旁路: ON" : "TUI 旁路: 待机";
-  $("wb-blocked-badge").textContent = `已阻断 ${rt.blockedCount} 次`;
+  const blockedBadge = $("wb-blocked-badge");
+  blockedBadge.className = `pill ${rt.blockedCount > 0 ? "pill-red" : ""}`;
+  blockedBadge.textContent = `已阻断 ${rt.blockedCount} 次`;
   updateSuggestToolbarButton();
 }
 
@@ -1463,6 +1485,7 @@ function renderWorkbenchTabsAndTerminal() {
     $("wb-tofu-badge").textContent = "TOFU";
     $("wb-tui-badge").className = "pill";
     $("wb-tui-badge").textContent = "TUI 旁路: 待机";
+    $("wb-blocked-badge").className = "pill";
     $("wb-blocked-badge").textContent = "已阻断 0 次";
     delete $("term-output").dataset.termBufId;
     $("term-output").textContent = "请选择左侧资产或按 ⌘K / Ctrl+K 建立 SSH 终端连接，然后直接在此终端区域键入命令（支持 → / Alt+Enter 补全、选中复制与粘贴）。";
@@ -1602,7 +1625,7 @@ function renderSftpDrawer() {
       const targetPath = b.dataset.sftpRm;
       openConfirmModal({
         title: "确认删除远端文件",
-        bodyHtml: `确定从 <strong>${escapeHtml(asset.name)}</strong> 删除 <span class="mono">${escapeHtml(targetPath)}</span> 吗？（若命中后端 realpath 敏感路径保护将被拒绝）`,
+        bodyHtml: `确定从 <strong>${escapeHtml(asset.name)}</strong> 删除 <span class="mono">${escapeHtml(targetPath)}</span> 吗？（若命中服务端敏感路径保护将被拒绝）`,
         confirmLabel: "确认删除",
         confirmClass: "btn-danger",
         onConfirm: async () => {
@@ -1760,6 +1783,25 @@ async function selectAuditRecord(sessionId) {
   }
 }
 
+function formatAuditStatus(status) {
+  if (status === "active") return "进行中";
+  if (status === "closed") return "已结束";
+  if (status === "kicked") return "已踢出";
+  return status || "-";
+}
+
+function formatRuleAction(action) {
+  const normalized = String(action || "block").toLowerCase();
+  if (normalized === "block") return "阻断";
+  if (normalized === "allow") return "放行";
+  return action;
+}
+
+function countBlockedMarkers(text) {
+  if (!text) return 0;
+  return text.split("[SSHWARD BLOCKED]").length - 1;
+}
+
 function renderAuditRecordList() {
   const retentionDays = Number(state.auditSettings?.retention_days || 0);
   const nowSec = Date.now() / 1000;
@@ -1772,7 +1814,7 @@ function renderAuditRecordList() {
       <div class="asset-item ${active ? "active-tab" : ""}" data-rec-id="${escapeHtml(rec.id)}">
         <div class="asset-item-top">
           <span>${escapeHtml(assetName)}</span>
-          <span class="pill ${rec.status === "kicked" ? "pill-amber" : rec.status === "active" ? "pill-green" : ""}">${escapeHtml(rec.status)}</span>
+          <span class="pill ${rec.status === "kicked" ? "pill-amber" : rec.status === "active" ? "pill-green" : ""}">${escapeHtml(formatAuditStatus(rec.status))}</span>
         </div>
         <div class="mono" style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">${escapeHtml(rec.id.slice(0, 12))} · ${escapeHtml(formatUnix(rec.started_at))}</div>
         <div class="asset-meta">
@@ -1795,7 +1837,7 @@ function renderPlayerFrame() {
   const rec = state.audits.find((a) => a.id === state.activeRecordId);
   const assetName = rec ? (getAsset(rec.asset_id)?.name || rec.asset_id) : state.activeRecordId;
   $("player-title").textContent = `Asciicast v2 播放器 — ${assetName}`;
-  $("player-meta").textContent = `Session ${state.activeRecordId} · 状态 ${rec?.status || "-"}`;
+  $("player-meta").textContent = `会话 ${state.activeRecordId} · 状态 ${formatAuditStatus(rec?.status)}`;
   $("btn-player-play").textContent = state.playerPlaying ? "⏸ 暂停" : "▶ 播放";
   $("player-time-label").textContent = `${state.playerTime.toFixed(1)}s / ${c.duration.toFixed(1)}s`;
   $("player-scrubber").max = String(c.duration);
@@ -1905,7 +1947,7 @@ function renderAssetsTable() {
       if (!a) return;
       openConfirmModal({
         title: `重置 TOFU 主机指纹 — ${a.name}`,
-        bodyHtml: `重置后将清空记录的公钥指纹，下次建连重新信任并写入 <span class="mono">hostkey_reset</span> 审计事件。`,
+        bodyHtml: `重置后将清空记录的公钥指纹，下次建连重新信任并记录「重置指纹」审计事件。`,
         confirmLabel: "确认重置",
         confirmClass: "btn-danger",
         onConfirm: async () => {
@@ -2318,10 +2360,10 @@ function renderSandboxResult() {
   const res = evaluateCommandFilter(cmd);
   if (res.blocked) {
     box.className = "callout danger";
-    box.innerHTML = `<strong>拦截结果: BLOCK (注入 \\x03)</strong> · 子命令 ${res.segments.length} 段 · 命中规则 <strong>${escapeHtml(res.rule.name)}</strong> (<span class="mono">${escapeHtml(res.segment)}</span>)`;
+    box.innerHTML = `<strong>拦截结果: 已阻断（发送 Ctrl+C 中断）</strong> · 子命令 ${res.segments.length} 段 · 命中规则 <strong>${escapeHtml(res.rule.name)}</strong> (<span class="mono">${escapeHtml(res.segment)}</span>)`;
   } else {
     box.className = "callout";
-    box.innerHTML = `<strong>放行结果: ALLOW</strong> · 已拆分子命令 (${res.segments.length} 段): <span class="mono">${escapeHtml(res.segments.join(" | ") || "(空)")}</span>`;
+    box.innerHTML = `<strong>放行结果: 允许放行</strong> · 已拆分子命令 (${res.segments.length} 段): <span class="mono">${escapeHtml(res.segments.join(" | ") || "(空)")}</span>`;
   }
 }
 
@@ -2330,7 +2372,7 @@ function renderRulesTable() {
     <tr>
       <td><strong>${escapeHtml(r.name)}</strong></td>
       <td class="mono" style="font-size:12px; color:var(--accent);">${escapeHtml(r.pattern)}</td>
-      <td><span class="pill pill-red">${escapeHtml(r.action || "block")}</span></td>
+      <td><span class="pill pill-red">${escapeHtml(formatRuleAction(r.action))}</span></td>
       <td><button class="btn btn-sm btn-danger" data-del-rule="${idx}">移除</button></td>
     </tr>`).join("") || `<tr><td colspan="4" style="text-align:center; color:var(--text-muted); padding:24px;">当前无阻断规则</td></tr>`;
 
@@ -3639,7 +3681,7 @@ function bindEvents() {
         method: "PUT",
         body: JSON.stringify(state.rules),
       });
-      showToast(`已热更新 ${res.rule_count} 条规则至 terminal-proxy`, "success");
+      showToast(`已热更新 ${res.rule_count} 条高危拦截规则`, "success");
       await loadRules();
     } catch (err) {
       showToast(`热更新失败: ${err.message}`, "danger");

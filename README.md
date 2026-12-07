@@ -28,7 +28,7 @@
 ```bash
 # 1. 校验并解压
 sha256sum -c SHA256SUMS.txt --ignore-missing
-mkdir -p sshward && tar -xzf sshward-v0.5.2-linux-x86_64.tar.gz --strip-components=1 -C sshward
+mkdir -p sshward && tar -xzf sshward-v0.5.3-linux-x86_64.tar.gz --strip-components=1 -C sshward
 cd sshward
 
 # 2. 初始化密钥文件（请替换为随机 32 字节以上密钥，并 chmod 600 data/secrets.env）
@@ -80,6 +80,6 @@ cargo test --workspace --locked
 - **多平台发布**：[release.yml](.github/workflows/release.yml) 在推送 `v*` 标签（或手动触发 `workflow_dispatch`）时校验 tag 与 [Cargo.toml](Cargo.toml) 版本一致，并发布 `linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`macos-aarch64`、`macos-x86_64` 归档包及 `SHA256SUMS.txt`。
 
 ```bash
-git tag -a v0.5.2 -m "Release v0.5.2"
+git tag -a v0.5.3 -m "Release v0.5.3"
 git push origin master --tags
 ```
