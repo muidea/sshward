@@ -401,6 +401,7 @@ impl SshRouterInner {
             inactivity_timeout: Some(Duration::from_secs(router_cfg.bastion_pool_max_idle_sec)),
             keepalive_interval: Some(Duration::from_secs(router_cfg.keepalive_interval_sec)),
             keepalive_max: 3,
+            nodelay: true,
             ..Default::default()
         };
         Ok(Arc::new(cfg))

@@ -17,8 +17,11 @@ function makeEmptyRow(cols) {
   return row;
 }
 
+let nextBufferId = 1;
+
 export class MiniTerminalBuffer {
   constructor(cols = 120, rows = 36) {
+    this.instanceId = nextBufferId++;
     this.cols = Math.max(20, cols);
     this.rows = Math.max(8, rows);
     this.maxScrollback = 1500;
@@ -33,6 +36,15 @@ export class MiniTerminalBuffer {
     this.parserState = "normal";
     this.csiBuf = "";
     this.oscEsc = false;
+
+    this.fullRenderNeeded = true;
+    this.dirtyRows = new Set();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
+    this.lastRenderedCursorRow = -1;
+    this.lastRenderedCursorCol = -1;
+    this.lastRenderedGhost = "";
+    this.lastRenderedFocused = false;
   }
 
   #createScreen(rows, cols) {
@@ -58,6 +70,10 @@ export class MiniTerminalBuffer {
     this.cursorCol = 0;
     this.parserState = "normal";
     this.csiBuf = "";
+    this.fullRenderNeeded = true;
+    this.dirtyRows.clear();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
   }
 
   resize(newCols, newRows) {
@@ -78,6 +94,10 @@ export class MiniTerminalBuffer {
     this.rows = rows;
     this.cursorRow = Math.min(this.cursorRow, rows - 1);
     this.cursorCol = Math.min(this.cursorCol, cols - 1);
+    this.fullRenderNeeded = true;
+    this.dirtyRows.clear();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
     return true;
   }
 
@@ -91,10 +111,25 @@ export class MiniTerminalBuffer {
     if (!this.altScreen && top) {
       this.scrollback.push(top);
       if (this.scrollback.length > this.maxScrollback) {
-        this.scrollback.splice(0, this.scrollback.length - this.maxScrollback);
+        const removed = this.scrollback.length - this.maxScrollback;
+        this.scrollback.splice(0, removed);
+        if (!this.fullRenderNeeded) {
+          this.trimmedScrollbackCount += removed;
+        }
+      }
+      if (!this.fullRenderNeeded) {
+        this.pendingScrollback.push(this.#renderRowHtml(top));
+        if (this.pendingScrollback.length > this.maxScrollback) {
+          this.fullRenderNeeded = true;
+          this.pendingScrollback = [];
+          this.trimmedScrollbackCount = 0;
+        }
       }
     }
     this.screen.push(makeEmptyRow(this.cols));
+    for (let r = 0; r < this.rows; r += 1) {
+      this.dirtyRows.add(r);
+    }
   }
 
   #lineFeed() {
@@ -114,6 +149,7 @@ export class MiniTerminalBuffer {
       ch,
       style: this.#styleClass(),
     };
+    this.dirtyRows.add(this.cursorRow);
     this.cursorCol += 1;
   }
 
@@ -128,6 +164,10 @@ export class MiniTerminalBuffer {
     this.screen = this.#createScreen(this.rows, this.cols);
     this.cursorRow = 0;
     this.cursorCol = 0;
+    this.fullRenderNeeded = true;
+    this.dirtyRows.clear();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
   }
 
   #leaveAltScreen() {
@@ -144,6 +184,10 @@ export class MiniTerminalBuffer {
       this.cursorRow = 0;
       this.cursorCol = 0;
     }
+    this.fullRenderNeeded = true;
+    this.dirtyRows.clear();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
   }
 
   #applySgr(raw) {
@@ -223,18 +267,27 @@ export class MiniTerminalBuffer {
         } else if (p1 === 2) {
           this.screen[this.cursorRow] = makeEmptyRow(this.cols);
         }
+        this.dirtyRows.add(this.cursorRow);
         break;
       }
       case "J": {
         if (p1 === 0) {
           for (let c = this.cursorCol; c < this.cols; c += 1) this.screen[this.cursorRow][c] = emptyCell();
           for (let r = this.cursorRow + 1; r < this.rows; r += 1) this.screen[r] = makeEmptyRow(this.cols);
+          for (let r = this.cursorRow; r < this.rows; r += 1) this.dirtyRows.add(r);
         } else if (p1 === 1) {
           for (let r = 0; r < this.cursorRow; r += 1) this.screen[r] = makeEmptyRow(this.cols);
           for (let c = 0; c <= Math.min(this.cursorCol, this.cols - 1); c += 1) this.screen[this.cursorRow][c] = emptyCell();
+          for (let r = 0; r <= this.cursorRow; r += 1) this.dirtyRows.add(r);
         } else if (p1 === 2 || p1 === 3) {
-          if (p1 === 3) this.scrollback = [];
+          if (p1 === 3) {
+            this.scrollback = [];
+            this.pendingScrollback = [];
+            this.trimmedScrollbackCount = 0;
+          }
           this.screen = this.#createScreen(this.rows, this.cols);
+          this.fullRenderNeeded = true;
+          this.dirtyRows.clear();
         }
         break;
       }
@@ -243,6 +296,7 @@ export class MiniTerminalBuffer {
         const row = this.screen[this.cursorRow];
         row.splice(this.cursorCol, n);
         while (row.length < this.cols) row.push(emptyCell());
+        this.dirtyRows.add(this.cursorRow);
         break;
       }
       case "@": {
@@ -250,6 +304,7 @@ export class MiniTerminalBuffer {
         const row = this.screen[this.cursorRow];
         for (let i = 0; i < n; i += 1) row.splice(this.cursorCol, 0, emptyCell());
         row.length = this.cols;
+        this.dirtyRows.add(this.cursorRow);
         break;
       }
       default:
@@ -402,13 +457,27 @@ export class MiniTerminalBuffer {
     return out.join("");
   }
 
-  renderHtml({ focused = false, ghostSuffix = "" } = {}) {
-    const htmlLines = [];
-    if (!this.altScreen) {
-      for (const r of this.scrollback) {
-        htmlLines.push(`<div class="term-vrow">${this.#renderRowHtml(r)}</div>`);
-      }
-    }
+  getCursorRowText() {
+    return this.#rowText(this.screen[this.cursorRow]);
+  }
+
+  getCursorPrefixText() {
+    const row = this.screen[this.cursorRow];
+    const end = Math.max(0, Math.min(this.cursorCol, row.length));
+    let s = "";
+    for (let c = 0; c < end; c += 1) s += row[c].ch;
+    return s.replace(/\s+$/, "");
+  }
+
+  getRecentPromptContext() {
+    return {
+      cursorRowText: this.getCursorRowText(),
+      cursorPrefixText: this.getCursorPrefixText(),
+      prevRowText: this.cursorRow > 0 ? this.#rowText(this.screen[this.cursorRow - 1]) : "",
+    };
+  }
+
+  #getLastNonEmptyScreenRow() {
     let lastNonEmpty = this.cursorRow;
     for (let r = this.screen.length - 1; r > this.cursorRow; r -= 1) {
       if (this.#rowText(this.screen[r]).length > 0) {
@@ -416,6 +485,144 @@ export class MiniTerminalBuffer {
         break;
       }
     }
+    return lastNonEmpty;
+  }
+
+  syncToDom(container, { focused = false, ghostSuffix = "" } = {}) {
+    if (!container) return;
+    const doc = container.ownerDocument;
+    const bufId = String(this.instanceId);
+    let scrollbackHost = container.querySelector(":scope > .term-scrollback-host");
+    let screenHost = container.querySelector(":scope > .term-screen-host");
+    const hostsReady = Boolean(scrollbackHost && screenHost);
+
+    const cursorUnchanged = this.cursorRow === this.lastRenderedCursorRow
+      && this.cursorCol === this.lastRenderedCursorCol
+      && ghostSuffix === this.lastRenderedGhost;
+
+    if (
+      !this.fullRenderNeeded
+      && hostsReady
+      && container.dataset.termBufId === bufId
+      && this.dirtyRows.size === 0
+      && this.pendingScrollback.length === 0
+      && this.trimmedScrollbackCount === 0
+      && cursorUnchanged
+    ) {
+      if (focused !== this.lastRenderedFocused) {
+        const curEl = screenHost.querySelector(".term-cursor");
+        if (curEl) curEl.classList.toggle("focused", Boolean(focused));
+        this.lastRenderedFocused = focused;
+      }
+      return;
+    }
+
+    const lastNonEmpty = this.#getLastNonEmptyScreenRow();
+    const targetCount = lastNonEmpty + 1;
+
+    if (this.fullRenderNeeded || !hostsReady || container.dataset.termBufId !== bufId) {
+      if (!hostsReady) {
+        container.innerHTML = "";
+        scrollbackHost = doc.createElement("div");
+        scrollbackHost.className = "term-scrollback-host";
+        screenHost = doc.createElement("div");
+        screenHost.className = "term-screen-host";
+        container.appendChild(scrollbackHost);
+        container.appendChild(screenHost);
+      }
+
+      if (this.altScreen) {
+        scrollbackHost.innerHTML = "";
+        scrollbackHost.classList.add("hidden");
+      } else {
+        scrollbackHost.classList.remove("hidden");
+        scrollbackHost.innerHTML = this.scrollback
+          .map((r) => `<div class="term-vrow">${this.#renderRowHtml(r)}</div>`)
+          .join("");
+      }
+
+      const screenParts = [];
+      for (let r = 0; r <= lastNonEmpty; r += 1) {
+        const isCursorRow = r === this.cursorRow;
+        const curCol = isCursorRow ? Math.min(this.cursorCol, this.cols - 1) : -1;
+        const rowGhost = isCursorRow && !this.altScreen ? ghostSuffix : "";
+        screenParts.push(
+          `<div class="term-vrow">${this.#renderRowHtml(this.screen[r], curCol, focused, rowGhost)}</div>`,
+        );
+      }
+      screenHost.innerHTML = screenParts.join("");
+      container.dataset.termBufId = bufId;
+    } else {
+      if (this.altScreen) {
+        scrollbackHost.classList.add("hidden");
+      } else {
+        scrollbackHost.classList.remove("hidden");
+        let trimLeft = this.trimmedScrollbackCount;
+        while (trimLeft > 0 && scrollbackHost.firstElementChild) {
+          scrollbackHost.firstElementChild.remove();
+          trimLeft -= 1;
+        }
+        if (this.pendingScrollback.length > 0) {
+          const frag = doc.createDocumentFragment();
+          for (const rowHtml of this.pendingScrollback) {
+            const div = doc.createElement("div");
+            div.className = "term-vrow";
+            div.innerHTML = rowHtml;
+            frag.appendChild(div);
+          }
+          scrollbackHost.appendChild(frag);
+        }
+        while (scrollbackHost.children.length > this.maxScrollback && scrollbackHost.firstElementChild) {
+          scrollbackHost.firstElementChild.remove();
+        }
+      }
+
+      const rowsToUpdate = new Set(this.dirtyRows);
+      while (screenHost.children.length < targetCount) {
+        const idx = screenHost.children.length;
+        const div = doc.createElement("div");
+        div.className = "term-vrow";
+        screenHost.appendChild(div);
+        rowsToUpdate.add(idx);
+      }
+      while (screenHost.children.length > targetCount && screenHost.lastElementChild) {
+        screenHost.lastElementChild.remove();
+      }
+
+      if (!cursorUnchanged || focused !== this.lastRenderedFocused) {
+        if (this.lastRenderedCursorRow >= 0 && this.lastRenderedCursorRow < targetCount) {
+          rowsToUpdate.add(this.lastRenderedCursorRow);
+        }
+        rowsToUpdate.add(this.cursorRow);
+      }
+
+      for (const r of rowsToUpdate) {
+        if (r < 0 || r >= targetCount) continue;
+        const isCursorRow = r === this.cursorRow;
+        const curCol = isCursorRow ? Math.min(this.cursorCol, this.cols - 1) : -1;
+        const rowGhost = isCursorRow && !this.altScreen ? ghostSuffix : "";
+        screenHost.children[r].innerHTML = this.#renderRowHtml(this.screen[r], curCol, focused, rowGhost);
+      }
+    }
+
+    this.dirtyRows.clear();
+    this.pendingScrollback = [];
+    this.trimmedScrollbackCount = 0;
+    this.fullRenderNeeded = false;
+    this.lastRenderedCursorRow = this.cursorRow;
+    this.lastRenderedCursorCol = this.cursorCol;
+    this.lastRenderedGhost = ghostSuffix;
+    this.lastRenderedFocused = focused;
+  }
+
+  renderHtml({ focused = false, ghostSuffix = "" } = {}) {
+    const htmlLines = [];
+    if (!this.altScreen) {
+      for (const r of this.scrollback) {
+        htmlLines.push(`<div class="term-vrow">${this.#renderRowHtml(r)}</div>`);
+      }
+    }
+    const lastNonEmpty = this.#getLastNonEmptyScreenRow();
     for (let r = 0; r <= lastNonEmpty; r += 1) {
       const isCursorRow = r === this.cursorRow;
       const curCol = isCursorRow ? Math.min(this.cursorCol, this.cols - 1) : -1;
@@ -490,9 +697,99 @@ export function extractActiveCommandPrefix(lineBuf) {
   return (parts[parts.length - 1] || "").replace(/^\s+/, "");
 }
 
-export function getCommandSuggestions(lineBuf, history = [], limit = 6) {
+const REPL_PROMPT_PATTERNS = [
+  /^(?:mysql|mariadb)(?:\s+\[[^\]]*\])?>\s*$/i,
+  /^\s*->\s*$/,
+  /^[a-z0-9_.-]+=[#>-]\s*$/i,
+  /^[a-z0-9_.-]+-[#>]\s*$/i,
+  /^(?:[\w.-]+:\d+|not connected)(?:\[\d+\])?>\s*$/i,
+  /^(?:opt|id|\[host\]|host|node)>\s*$/i,
+  /^(?:>>>|\.\.\.|sql>|clickhouse[^)]*:\)|atlas-[^\s>]+>)\s*$/i,
+];
+
+export function detectNonShellReplPrompt(promptLine) {
+  const trimmed = String(promptLine || "").trim();
+  if (!trimmed) return false;
+  return REPL_PROMPT_PATTERNS.some((rx) => rx.test(trimmed));
+}
+
+const PASSWORD_PROMPT_RE = /(?:\[sudo\]\s*password|'s\s+password|\b(?:enter|current|old|new|retype|confirm|login|root|admin|sudo|ssh|vault|become|db|database|unix|pem|private\s+key)?\s*(?:pass(?:word|phrase|code)|pass\s+phrase|passwd)\b|\benter\s+pin\b|\bpin\s+for\b)/i;
+const MFA_PROMPT_RE = /(?:\b(?:verification|auth(?:entication)?|security|sms|2fa|mfa|totp|otp|dynamic|google\s+authenticator)\s*code\b|\b(?:otp|totp|mfa|2fa|passcode)\b|\bduo\s+passcode\b|\b(?:access|api|auth|personal|vault|bearer|secret)\s*(?:token|key)\b|\bsecret\s*(?:access\s*)?key\b|\btoken\s*\(will be hidden\)|\bunlock\s+(?:keychain|vault|keyring)\b)/i;
+const CN_PASSWORD_PROMPT_RE = /(?:密码|口令|私钥密码|登录密码|旧密码|新密码|确认密码)(?:\s*[（(\[][^）)\]]{0,24}[）)\]])?\s*[:：?？>]\s*$/;
+const CN_MFA_PROMPT_RE = /(?:动态码|动态口令|验证码|短信验证码|双因素验证码|二次认证|令牌|密钥|MFA\s*码)(?:\s*[（(\[][^）)\]]{0,24}[）)\]])?\s*[:：?？>]\s*$/i;
+const PROMPT_TERMINATOR_RE = /(?:[:：?？>]|\(will be hidden\)\s*[:：]?)\s*$/i;
+
+export function detectSensitivePrompt(ctx) {
+  const active = (
+    typeof ctx === "string" ? ctx : (ctx?.cursorPrefixText || ctx?.cursorRowText || "")
+  ).trimEnd();
+  if (!active) return { sensitive: false, reason: "" };
+
+  // 正常 Shell 提示符（如 root@host:/etc/password# 或 user@box:~/secret$）直接排除，避免目录名误报
+  if (/[$#%❯➜]\s*$/.test(active) || detectNonShellReplPrompt(active)) {
+    return { sensitive: false, reason: "" };
+  }
+
+  if (!PROMPT_TERMINATOR_RE.test(active)) {
+    return { sensitive: false, reason: "" };
+  }
+
+  const prev = typeof ctx === "string" ? "" : String(ctx?.prevRowText || "").trim();
+  const combined = prev ? `${prev} ${active}`.trim() : active;
+
+  if (CN_MFA_PROMPT_RE.test(active) || MFA_PROMPT_RE.test(active) || MFA_PROMPT_RE.test(combined)) {
+    return { sensitive: true, reason: "prompt", kind: "mfa" };
+  }
+  if (
+    CN_PASSWORD_PROMPT_RE.test(active)
+    || PASSWORD_PROMPT_RE.test(active)
+    || PASSWORD_PROMPT_RE.test(combined)
+  ) {
+    return { sensitive: true, reason: "prompt", kind: "password" };
+  }
+  return { sensitive: false, reason: "" };
+}
+
+const SENSITIVE_COMMAND_PATTERNS = [
+  /(?:^|[;&|]\s*)auth\s+\S/i,
+  /\bacl\s+setuser\b.*>\S/i,
+  /(?:^|[;&|]\s*)(?:sudo\s+)?(?:passwd|chpasswd|htpasswd|sshpass)\b/i,
+  /\b(?:mysql|mariadb|mysqldump)\b.*\s-p\S/i,
+  /(?:--password|--passwd|--pass|--token|--api-key|--secret|--auth-token)(?:=|\s+)\S/i,
+  /\bredis-cli\b.*\s-a\s+\S/i,
+  /\bcurl\b.*\s(?:-u|--user)\s+\S+:\S+/i,
+  /authorization:\s*(?:bearer|basic|token)\s+\S/i,
+  /(?:^|[\s;&|])(?:export\s+)?(?=[A-Za-z_])[A-Za-z0-9_]*(?:PASS(?:WORD|WD|PHRASE)?|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH)[A-Za-z0-9_]*\s*=\s*\S/i,
+  /(?:^|[\s;&|])(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH|SSHPASS|VAULT_TOKEN|AWS_SECRET_ACCESS_KEY)\s*=/i,
+  /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|ftp|sftp):\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /\b(?:identified\s+by\s+\S|set\s+password\b|(?:alter|create)\s+user\b.*\bpassword\b)/i,
+  /\bdocker\s+login\b.*\s-p\s+\S/i,
+  /\bvault\s+login\s+(?!-)\S/i,
+  /\|\s*(?:sudo\s+-S|chpasswd|passwd\s+--stdin|docker\s+login\b.*--password-stdin)\b/i,
+];
+
+export function isMaskedEchoChunk(echoChars, queuedChars = []) {
+  if (!echoChars || !/^[*\u2022]+$/.test(echoChars)) return false;
+  return queuedChars.some((ch) => ch !== "*" && ch !== "•");
+}
+
+export function isSensitiveCommandLine(line) {
+  const s = String(line || "");
+  if (!s.trim()) return false;
+  return SENSITIVE_COMMAND_PATTERNS.some((rx) => rx.test(s));
+}
+
+export function getCommandSuggestions(lineBuf, history = [], limit = 6, options = {}) {
+  const {
+    minLength = 2,
+    allowSubstring = false,
+    includeCatalog = true,
+  } = options;
+
+  if (isSensitiveCommandLine(lineBuf)) return [];
+
   const active = extractActiveCommandPrefix(lineBuf);
-  if (!active) return [];
+  if (!active || active.trim().length < minLength) return [];
   const qLower = active.toLowerCase();
 
   const seen = new Set();
@@ -511,7 +808,7 @@ export function getCommandSuggestions(lineBuf, history = [], limit = 6) {
         desc,
         source,
       });
-    } else if (active.length >= 2 && lower.includes(qLower)) {
+    } else if (allowSubstring && active.length >= 2 && lower.includes(qLower)) {
       subMatches.push({
         cmd: normalized,
         suffix: "",
@@ -522,10 +819,13 @@ export function getCommandSuggestions(lineBuf, history = [], limit = 6) {
   };
 
   for (const h of history) {
+    if (isSensitiveCommandLine(h)) continue;
     pushCandidate(h, "最近执行记录", "历史");
   }
-  for (const item of COMMAND_CATALOG) {
-    pushCandidate(item.cmd, item.desc, "常用");
+  if (includeCatalog) {
+    for (const item of COMMAND_CATALOG) {
+      pushCandidate(item.cmd, item.desc, "常用");
+    }
   }
 
   return [...prefixMatches, ...subMatches].slice(0, limit);

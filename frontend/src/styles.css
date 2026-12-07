@@ -547,6 +547,12 @@ button, input, select, textarea {
   color: var(--accent);
 }
 
+.btn-sensitive-lock {
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--amber);
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -915,12 +921,17 @@ input:focus, select:focus, textarea:focus {
   user-select: none;
 }
 
+.term-scrollback-host,
+.term-screen-host {
+  display: block;
+}
+
 .term-ime-input {
   position: absolute;
-  left: -9999px;
-  bottom: 0;
+  left: 0;
+  top: 0;
   width: 2px;
-  height: 20px;
+  height: 19px;
   opacity: 0;
   padding: 0;
   border: 0;
@@ -932,8 +943,9 @@ input:focus, select:focus, textarea:focus {
 .term-suggest-popup {
   position: absolute;
   left: 16px;
-  bottom: 14px;
-  width: min(560px, calc(100% - 32px));
+  top: auto;
+  bottom: auto;
+  width: min(520px, calc(100% - 24px));
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);

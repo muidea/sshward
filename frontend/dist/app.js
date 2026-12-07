@@ -1,16 +1,39 @@
 import {
   MiniTerminalBuffer,
+  detectNonShellReplPrompt,
+  detectSensitivePrompt,
   escapeHtml,
   extractActiveCommandPrefix,
   getCommandSuggestions,
+  isMaskedEchoChunk,
+  isSensitiveCommandLine,
 } from "./terminal.js";
 
 const $ = (id) => document.getElementById(id);
+const textEncoder = new TextEncoder();
+const SUGGEST_MODES = ["popup", "ghost", "off"];
+
+function loadSuggestMode() {
+  try {
+    const raw = localStorage.getItem("sshward_suggest_mode");
+    return SUGGEST_MODES.includes(raw) ? raw : "popup";
+  } catch (_) {
+    return "popup";
+  }
+}
+
+function saveSuggestMode(mode) {
+  try {
+    localStorage.setItem("sshward_suggest_mode", mode);
+  } catch (_) {}
+}
 
 function loadSavedHistory() {
   try {
     const raw = JSON.parse(localStorage.getItem("sshward_cmd_history") || "[]");
-    return Array.isArray(raw) ? raw.filter((x) => typeof x === "string").slice(0, 200) : [];
+    return Array.isArray(raw)
+      ? raw.filter((x) => typeof x === "string" && x.trim().length >= 2 && !isSensitiveCommandLine(x)).slice(0, 200)
+      : [];
   } catch (_) {
     return [];
   }
@@ -18,7 +41,7 @@ function loadSavedHistory() {
 
 function saveCommandHistory(cmd) {
   const clean = String(cmd || "").trim();
-  if (!clean) return;
+  if (clean.length < 2 || isSensitiveCommandLine(clean)) return;
   state.cmdHistory = [clean, ...state.cmdHistory.filter((x) => x !== clean)].slice(0, 200);
   try {
     localStorage.setItem("sshward_cmd_history", JSON.stringify(state.cmdHistory));
@@ -34,7 +57,7 @@ const state = {
   sidebarHidden: false,
   assetRailCollapsed: false,
   autoCollapseOnInput: true,
-  autoSuggestEnabled: true,
+  suggestMode: loadSuggestMode(),
   sftpOpen: false,
 
   assets: [],
@@ -57,6 +80,9 @@ const state = {
   suggestItems: [],
   suggestIndex: 0,
   suggestDismissed: false,
+  suggestPopupOpen: false,
+  suggestTimer: null,
+  suggestGhostTimer: null,
   lastPtySize: { cols: 120, rows: 36 },
 
   cmdHistory: loadSavedHistory(),
@@ -142,8 +168,13 @@ function forceLogout(reason) {
   closeAllOverlays();
   localStorage.removeItem("sshward_token");
   for (const rt of state.terminals.values()) {
+    if (rt.echoNoEchoTimer) {
+      clearTimeout(rt.echoNoEchoTimer);
+      rt.echoNoEchoTimer = null;
+    }
     try { rt.ws?.close(); } catch (_) {}
   }
+  clearSuggestionsUI();
   state.terminals.clear();
   state.openTabIds = [];
   state.activeTabAssetId = null;
@@ -251,11 +282,7 @@ function applyLayoutPanels() {
     autoBtn.classList.toggle("btn-toggle-active", state.autoCollapseOnInput);
   }
 
-  const suggestBtn = $("btn-toggle-suggest");
-  if (suggestBtn) {
-    suggestBtn.textContent = state.autoSuggestEnabled ? "✨ 联想: 开" : "✨ 联想: 关";
-    suggestBtn.classList.toggle("btn-toggle-active", state.autoSuggestEnabled);
-  }
+  updateSuggestToolbarButton();
 
   const isMax = state.sidebarHidden && state.assetRailCollapsed;
   const maxBtn = $("btn-toggle-maximize");
@@ -496,6 +523,7 @@ async function openAssetTerminal(assetId) {
   let rt = state.terminals.get(assetId);
   if (!rt) {
     rt = {
+      assetId,
       ws: null,
       status: "connecting",
       sessionId: "",
@@ -504,7 +532,17 @@ async function openAssetTerminal(assetId) {
       lastErrorShown: false,
       buffer: new MiniTerminalBuffer(state.lastPtySize.cols, state.lastPtySize.rows),
       lineBuf: "",
+      lineSyncBroken: false,
+      lineEchoConfirmed: false,
+      lineContainsSecret: false,
+      sensitiveMode: false,
+      sensitiveReason: "",
+      replMode: false,
+      echoQueue: [],
+      echoNoEchoTimer: null,
       pendingRender: false,
+      renderScheduled: false,
+      forceScrollBottom: true,
     };
     state.terminals.set(assetId, rt);
   }
@@ -531,7 +569,9 @@ async function connectTerminalWs(assetId) {
   rt.status = "connecting";
   rt.tuiMode = false;
   rt.lastErrorShown = false;
-  rt.lineBuf = "";
+  rt.replMode = false;
+  rt.forceScrollBottom = true;
+  resetInputLineState(rt, { clearSensitive: true });
   rt.buffer.clear();
   rt.buffer.writeSystemLine(
     `[SSHWard] 正在为 ${asset.name} (${asset.host}:${asset.port}) 签发一次性 WebSocket Ticket...`,
@@ -587,15 +627,19 @@ async function connectTerminalWs(assetId) {
         const chunk = decoder.decode(ev.data, { stream: true });
         if (chunk.includes("[SSHWARD BLOCKED]")) {
           rt.blockedCount += 1;
-          rt.lineBuf = "";
-          refreshSuggestions();
+          resetInputLineState(rt, { clearSensitive: true });
           showToast(`${asset.name} 触发实时高危命令阻断`, "danger");
         }
         rt.buffer.feed(chunk);
         rt.tuiMode = rt.buffer.altScreen;
+        if (rt.tuiMode) {
+          if (state.activeTabAssetId === assetId) clearSuggestionsUI();
+        } else {
+          observeRemoteOutputForInput(rt, chunk);
+        }
       }
       if (state.activeTabAssetId === assetId) {
-        renderTerminalLiveOnly();
+        scheduleTerminalRender(rt);
       }
     };
 
@@ -603,13 +647,14 @@ async function connectTerminalWs(assetId) {
       if (rt.ws !== socket) return;
       rt.lastErrorShown = true;
       rt.buffer.writeSystemLine("[SSHWARD ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。", "err");
-      if (state.activeTabAssetId === assetId) renderTerminalLiveOnly();
+      if (state.activeTabAssetId === assetId) scheduleTerminalRender(rt);
     };
 
     socket.onclose = (ev) => {
       if (rt.ws !== socket) return;
       rt.status = "closed";
       rt.tuiMode = false;
+      resetInputLineState(rt, { clearSensitive: true });
       const reasonSuffix = ev && (ev.code !== 1000 || ev.reason)
         ? ` (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`
         : "";
@@ -632,6 +677,10 @@ async function connectTerminalWs(assetId) {
 
 function closeTerminalTab(assetId) {
   const rt = state.terminals.get(assetId);
+  if (rt?.echoNoEchoTimer) {
+    clearTimeout(rt.echoNoEchoTimer);
+    rt.echoNoEchoTimer = null;
+  }
   if (rt?.ws) {
     rt.ws.onopen = null;
     rt.ws.onmessage = null;
@@ -644,8 +693,7 @@ function closeTerminalTab(assetId) {
   if (state.activeTabAssetId === assetId) {
     state.activeTabAssetId = state.openTabIds[0] || null;
   }
-  state.suggestItems = [];
-  renderSuggestPopup();
+  clearSuggestionsUI();
   renderWorkbenchAll();
 }
 
@@ -729,7 +777,7 @@ function focusTerminalIme() {
   ime.focus({ preventScroll: true });
   state.termFocused = true;
   collapseForTerminalFocus();
-  renderTerminalLiveOnly();
+  scheduleTerminalRender(state.terminals.get(state.activeTabAssetId));
 }
 
 function measureTerminalGrid() {
@@ -771,15 +819,306 @@ function sendRawToActiveTerminal(text) {
     showToast("当前终端未连接，请先连接或点击重连", "warn");
     return false;
   }
-  rt.ws.send(new TextEncoder().encode(text));
+  rt.ws.send(textEncoder.encode(text));
   return true;
+}
+
+function updateSuggestToolbarButton() {
+  const btn = $("btn-toggle-suggest");
+  if (!btn) return;
+  const rt = state.terminals.get(state.activeTabAssetId);
+  if (rt?.sensitiveMode) {
+    btn.textContent = "🔒 密码保护";
+    btn.classList.remove("btn-toggle-active");
+    btn.classList.add("btn-sensitive-lock");
+    btn.title = "检测到密码/口令/验证码输入，已自动禁止命令联想与历史记录";
+    return;
+  }
+  btn.classList.remove("btn-sensitive-lock");
+  if (state.suggestMode === "popup") {
+    btn.textContent = "✨ 联想: 浮窗";
+    btn.classList.add("btn-toggle-active");
+    btn.title = "行内幽灵提示 + 停顿浮窗（点击切换模式，Ctrl+Space 手动唤起）";
+  } else if (state.suggestMode === "ghost") {
+    btn.textContent = "✨ 联想: 行内";
+    btn.classList.add("btn-toggle-active");
+    btn.title = "仅行内幽灵提示（点击切换模式，Ctrl+Space 展开列表）";
+  } else {
+    btn.textContent = "✨ 联想: 关";
+    btn.classList.remove("btn-toggle-active");
+    btn.title = "已关闭命令联想（点击切换模式）";
+  }
+}
+
+function clearSuggestionsUI() {
+  if (state.suggestTimer) {
+    clearTimeout(state.suggestTimer);
+    state.suggestTimer = null;
+  }
+  if (state.suggestGhostTimer) {
+    clearTimeout(state.suggestGhostTimer);
+    state.suggestGhostTimer = null;
+  }
+  state.suggestItems = [];
+  state.suggestIndex = 0;
+  state.suggestPopupOpen = false;
+  renderSuggestPopup();
+}
+
+function resetInputLineState(rt, { clearSensitive = true } = {}) {
+  if (!rt) return;
+  rt.lineBuf = "";
+  rt.lineSyncBroken = false;
+  rt.lineEchoConfirmed = false;
+  rt.lineContainsSecret = false;
+  rt.echoQueue = [];
+  if (rt.echoNoEchoTimer) {
+    clearTimeout(rt.echoNoEchoTimer);
+    rt.echoNoEchoTimer = null;
+  }
+  if (clearSensitive) {
+    rt.sensitiveMode = false;
+    rt.sensitiveReason = "";
+  }
+  if (state.terminals.get(state.activeTabAssetId) === rt) {
+    state.suggestDismissed = false;
+    clearSuggestionsUI();
+    updateSuggestToolbarButton();
+  }
+}
+
+function enterSensitiveMode(rt, reason = "prompt") {
+  if (!rt) return;
+  const changed = !rt.sensitiveMode || rt.sensitiveReason !== reason;
+  rt.sensitiveMode = true;
+  if (!rt.sensitiveReason || reason === "prompt" || reason === "masked-echo") {
+    rt.sensitiveReason = reason;
+  }
+  rt.lineBuf = "";
+  rt.lineEchoConfirmed = false;
+  rt.lineContainsSecret = true;
+  if (reason !== "no-echo") {
+    rt.echoQueue = [];
+  }
+  if (rt.echoNoEchoTimer) {
+    clearTimeout(rt.echoNoEchoTimer);
+    rt.echoNoEchoTimer = null;
+  }
+  if (state.terminals.get(state.activeTabAssetId) === rt) {
+    clearSuggestionsUI();
+    if (changed) {
+      updateSuggestToolbarButton();
+      scheduleTerminalRender(rt);
+    }
+  }
+}
+
+function recordPrintableInput(rt, text) {
+  if (!rt || !text || rt.tuiMode) return;
+  if (!rt.sensitiveMode && detectSensitivePrompt(rt.buffer.getRecentPromptContext()).sensitive) {
+    enterSensitiveMode(rt, "prompt");
+    return;
+  }
+  if (rt.sensitiveMode) {
+    // 密码/口令/OTP 输入期间绝不记录行缓冲，不触发任何联想
+    return;
+  }
+
+  for (const ch of text) {
+    if (ch === "\r" || ch === "\n") {
+      if (
+        !rt.sensitiveMode
+        && !rt.lineContainsSecret
+        && rt.lineEchoConfirmed
+        && !rt.lineSyncBroken
+        && !rt.replMode
+      ) {
+        saveCommandHistory(rt.lineBuf);
+      }
+      resetInputLineState(rt, { clearSensitive: true });
+      continue;
+    }
+
+    rt.lineBuf += ch;
+    if (isSensitiveCommandLine(rt.lineBuf)) {
+      rt.lineContainsSecret = true;
+    }
+
+    if (!rt.lineSyncBroken && !rt.lineContainsSecret) {
+      rt.echoQueue.push({ ch, sentAt: Date.now() });
+      if (rt.echoQueue.length > 64) {
+        rt.echoQueue.splice(0, rt.echoQueue.length - 64);
+      }
+      if (rt.echoNoEchoTimer) clearTimeout(rt.echoNoEchoTimer);
+      rt.echoNoEchoTimer = setTimeout(() => {
+        rt.echoNoEchoTimer = null;
+        if (!rt.tuiMode && !rt.sensitiveMode && rt.echoQueue.length >= 2 && !rt.lineEchoConfirmed) {
+          enterSensitiveMode(rt, "no-echo");
+        }
+      }, 400);
+    }
+  }
+
+  if (state.terminals.get(state.activeTabAssetId) === rt) {
+    if (rt.lineContainsSecret) {
+      clearSuggestionsUI();
+    } else {
+      scheduleSuggestionsUpdate(rt);
+    }
+  }
+}
+
+function observeRemoteOutputForInput(rt, chunk) {
+  if (!rt || rt.tuiMode) return;
+  const visible = stripAnsiForDisplay(chunk);
+  const hasNewline = visible.includes("\n");
+  const promptCtx = rt.buffer.getRecentPromptContext();
+  const sens = detectSensitivePrompt(promptCtx);
+
+  if (detectNonShellReplPrompt(promptCtx.cursorPrefixText)) {
+    rt.replMode = true;
+  } else if (hasNewline) {
+    rt.replMode = false;
+  }
+
+  if (sens.sensitive) {
+    enterSensitiveMode(rt, "prompt");
+    return;
+  }
+
+  if (rt.sensitiveMode) {
+    if (rt.sensitiveReason === "prompt") {
+      // Prompt 锁定态仅在换行切到非敏感新行时解除；同行的明文回显（如 MFA/OTP）绝不解除锁定
+      if (hasNewline && rt.echoQueue.length === 0) {
+        rt.sensitiveMode = false;
+        rt.sensitiveReason = "";
+        if (state.terminals.get(state.activeTabAssetId) === rt) {
+          updateSuggestToolbarButton();
+        }
+      }
+      return;
+    }
+    if (rt.sensitiveReason === "masked-echo") {
+      if (hasNewline) {
+        rt.sensitiveMode = false;
+        rt.sensitiveReason = "";
+        if (state.terminals.get(state.activeTabAssetId) === rt) {
+          updateSuggestToolbarButton();
+        }
+      }
+      return;
+    }
+  }
+
+  const echoChars = visible.replace(/[\x00-\x1f\x7f]/g, "");
+  if (rt.echoQueue.length > 0 && echoChars.length > 0) {
+    if (isMaskedEchoChunk(echoChars, rt.echoQueue.map((q) => q.ch))) {
+      enterSensitiveMode(rt, "masked-echo");
+      return;
+    }
+
+    let matchedAny = false;
+    for (const ech of echoChars) {
+      const idx = rt.echoQueue.findIndex((item) => item.ch === ech);
+      if (idx !== -1) {
+        rt.echoQueue.splice(0, idx + 1);
+        matchedAny = true;
+      }
+    }
+    if (matchedAny) {
+      if (rt.sensitiveMode && rt.sensitiveReason === "no-echo") {
+        rt.sensitiveMode = false;
+        rt.sensitiveReason = "";
+        if (state.terminals.get(state.activeTabAssetId) === rt) {
+          updateSuggestToolbarButton();
+        }
+      }
+      rt.lineEchoConfirmed = true;
+      if (rt.echoQueue.length === 0 && rt.echoNoEchoTimer) {
+        clearTimeout(rt.echoNoEchoTimer);
+        rt.echoNoEchoTimer = null;
+      }
+      if (state.terminals.get(state.activeTabAssetId) === rt) {
+        scheduleSuggestionsUpdate(rt);
+      }
+    }
+  } else if (rt.sensitiveMode && rt.sensitiveReason === "no-echo" && hasNewline) {
+    rt.sensitiveMode = false;
+    rt.sensitiveReason = "";
+    if (state.terminals.get(state.activeTabAssetId) === rt) {
+      updateSuggestToolbarButton();
+    }
+  }
+}
+
+function positionImeInput() {
+  const ime = $("term-ime-input");
+  const stage = $("term-stage");
+  const cursor = $("term-output")?.querySelector(".term-cursor");
+  if (!ime || !stage) return;
+  if (!cursor) {
+    ime.style.left = "16px";
+    ime.style.top = "14px";
+    return;
+  }
+  const stageRect = stage.getBoundingClientRect();
+  const curRect = cursor.getBoundingClientRect();
+  if (stageRect.width < 20 || stageRect.height < 20) return;
+  const left = Math.max(0, Math.min(stageRect.width - 12, curRect.left - stageRect.left));
+  const top = Math.max(0, Math.min(stageRect.height - 22, curRect.top - stageRect.top));
+  ime.style.left = `${Math.round(left)}px`;
+  ime.style.top = `${Math.round(top)}px`;
+}
+
+function positionSuggestPopup() {
+  const popup = $("term-suggest-popup");
+  const stage = $("term-stage");
+  if (!popup || popup.classList.contains("hidden") || !stage) return;
+
+  const stageRect = stage.getBoundingClientRect();
+  const cursor = $("term-output")?.querySelector(".term-cursor");
+  if (!cursor || stageRect.width < 40 || stageRect.height < 40) {
+    popup.style.left = "16px";
+    popup.style.bottom = "14px";
+    popup.style.top = "auto";
+    return;
+  }
+
+  const curRect = cursor.getBoundingClientRect();
+  const popupRect = popup.getBoundingClientRect();
+  const ph = popupRect.height || 180;
+  const pw = popupRect.width || Math.min(520, stageRect.width - 24);
+  const relTop = curRect.top - stageRect.top;
+  const relBottom = curRect.bottom - stageRect.top;
+  const relLeft = curRect.left - stageRect.left;
+
+  const spaceBelow = stageRect.height - relBottom - 10;
+  const spaceAbove = relTop - 10;
+  const top = (spaceBelow >= ph || spaceBelow >= spaceAbove)
+    ? Math.min(stageRect.height - ph - 8, relBottom + 6)
+    : Math.max(8, relTop - ph - 6);
+  const left = Math.max(10, Math.min(stageRect.width - pw - 10, relLeft));
+
+  popup.style.top = `${Math.round(top)}px`;
+  popup.style.left = `${Math.round(left)}px`;
+  popup.style.bottom = "auto";
 }
 
 function renderSuggestPopup() {
   const popup = $("term-suggest-popup");
   if (!popup) return;
   const rt = state.terminals.get(state.activeTabAssetId);
-  if (!state.autoSuggestEnabled || !rt || rt.tuiMode || rt.status !== "open" || state.suggestDismissed || !state.suggestItems.length) {
+  const showPopup = state.suggestMode !== "off"
+    && state.suggestPopupOpen
+    && rt
+    && !rt.tuiMode
+    && !rt.sensitiveMode
+    && !rt.lineContainsSecret
+    && rt.status === "open"
+    && !state.suggestDismissed
+    && state.suggestItems.length > 0;
+
+  if (!showPopup) {
     popup.classList.add("hidden");
     popup.innerHTML = "";
     return;
@@ -798,10 +1137,11 @@ function renderSuggestPopup() {
   popup.innerHTML = `
     <div class="term-suggest-list">${listHtml}</div>
     <div class="term-suggest-footer">
-      <span>Tab / → 采纳联想 · Alt+↑↓ 切换 · Esc 收起</span>
+      <span>→ / Alt+Enter 采纳 · Alt+↑↓ 切换 · Ctrl+Space 唤起 · Esc 本行静默 · Tab 归还远端</span>
       <span>${state.suggestIndex + 1} / ${state.suggestItems.length}</span>
     </div>`;
   popup.classList.remove("hidden");
+  positionSuggestPopup();
 
   popup.querySelectorAll("[data-suggest-idx]").forEach((btn) => {
     btn.onmousedown = (e) => e.preventDefault();
@@ -813,50 +1153,168 @@ function renderSuggestPopup() {
   });
 }
 
-function refreshSuggestions() {
-  const rt = state.terminals.get(state.activeTabAssetId);
-  if (!state.autoSuggestEnabled || !rt || rt.tuiMode || rt.status !== "open") {
-    state.suggestItems = [];
-    renderSuggestPopup();
+function scheduleSuggestionsUpdate(rt, { immediate = false, manual = false } = {}) {
+  if (state.suggestTimer) {
+    clearTimeout(state.suggestTimer);
+    state.suggestTimer = null;
+  }
+  if (state.suggestGhostTimer) {
+    clearTimeout(state.suggestGhostTimer);
+    state.suggestGhostTimer = null;
+  }
+
+  if (
+    state.suggestMode === "off"
+    || !rt
+    || state.terminals.get(state.activeTabAssetId) !== rt
+    || rt.status !== "open"
+    || rt.tuiMode
+    || rt.sensitiveMode
+    || rt.lineContainsSecret
+  ) {
+    clearSuggestionsUI();
+    scheduleTerminalRender(rt);
     return;
   }
-  state.suggestItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6);
-  state.suggestIndex = 0;
-  renderSuggestPopup();
+
+  if (manual) {
+    if (rt.lineSyncBroken) {
+      clearSuggestionsUI();
+      scheduleTerminalRender(rt);
+      return;
+    }
+    state.suggestDismissed = false;
+    const items = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
+      minLength: 1,
+      allowSubstring: true,
+      includeCatalog: !rt.replMode,
+    });
+    state.suggestItems = items;
+    state.suggestIndex = 0;
+    state.suggestPopupOpen = items.length > 0;
+    renderSuggestPopup();
+    scheduleTerminalRender(rt);
+    return;
+  }
+
+  if (rt.lineSyncBroken || rt.replMode || state.suggestDismissed || !rt.lineEchoConfirmed) {
+    clearSuggestionsUI();
+    scheduleTerminalRender(rt);
+    return;
+  }
+
+  // 连续输入期间立刻隐藏浮窗避免闪烁，仅在停顿后显示
+  if (state.suggestPopupOpen) {
+    state.suggestPopupOpen = false;
+    renderSuggestPopup();
+  }
+
+  const updateGhostOnly = () => {
+    if (
+      state.terminals.get(state.activeTabAssetId) !== rt
+      || state.suggestMode === "off"
+      || rt.tuiMode
+      || rt.sensitiveMode
+      || rt.lineContainsSecret
+      || rt.lineSyncBroken
+      || rt.replMode
+      || state.suggestDismissed
+      || !rt.lineEchoConfirmed
+    ) {
+      clearSuggestionsUI();
+      scheduleTerminalRender(rt);
+      return;
+    }
+    state.suggestItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
+      minLength: 2,
+      allowSubstring: false,
+      includeCatalog: true,
+    });
+    state.suggestIndex = 0;
+    scheduleTerminalRender(rt);
+  };
+
+  if (immediate) {
+    updateGhostOnly();
+  } else {
+    state.suggestGhostTimer = setTimeout(() => {
+      state.suggestGhostTimer = null;
+      updateGhostOnly();
+    }, 120);
+  }
+
+  if (state.suggestMode === "popup") {
+    state.suggestTimer = setTimeout(() => {
+      state.suggestTimer = null;
+      if (
+        state.terminals.get(state.activeTabAssetId) !== rt
+        || state.suggestMode !== "popup"
+        || rt.tuiMode
+        || rt.sensitiveMode
+        || rt.lineContainsSecret
+        || rt.lineSyncBroken
+        || rt.replMode
+        || state.suggestDismissed
+        || !rt.lineEchoConfirmed
+      ) {
+        return;
+      }
+      state.suggestItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
+        minLength: 2,
+        allowSubstring: false,
+        includeCatalog: true,
+      });
+      state.suggestIndex = 0;
+      state.suggestPopupOpen = state.suggestItems.length > 0;
+      renderSuggestPopup();
+      scheduleTerminalRender(rt);
+    }, immediate ? 0 : 250);
+  }
 }
 
 function acceptSuggestion(item) {
   const rt = state.terminals.get(state.activeTabAssetId);
-  if (!rt || !item) return;
+  if (!rt || !item || rt.sensitiveMode || rt.tuiMode) return;
   if (item.suffix) {
     if (sendRawToActiveTerminal(item.suffix)) {
       rt.lineBuf += item.suffix;
+      rt.lineEchoConfirmed = true;
+      rt.lineContainsSecret = isSensitiveCommandLine(rt.lineBuf);
     }
   } else {
     const active = extractActiveCommandPrefix(rt.lineBuf);
     const bs = "\x7f".repeat([...active].length);
     if (sendRawToActiveTerminal(`${bs}${item.cmd}`)) {
       rt.lineBuf = rt.lineBuf.slice(0, rt.lineBuf.length - active.length) + item.cmd;
+      rt.lineEchoConfirmed = true;
+      rt.lineContainsSecret = isSensitiveCommandLine(rt.lineBuf);
     }
   }
   state.suggestDismissed = false;
-  refreshSuggestions();
-  renderTerminalLiveOnly();
+  clearSuggestionsUI();
+  scheduleTerminalRender(rt, { forceScroll: true });
   focusTerminalIme();
 }
 
 function handlePastedText(text) {
   if (!text) return;
+  const rt = state.terminals.get(state.activeTabAssetId);
+  const promptSens = rt ? detectSensitivePrompt(rt.buffer.getRecentPromptContext()).sensitive : false;
+  if (rt && (rt.sensitiveMode || promptSens)) {
+    enterSensitiveMode(rt, "prompt");
+    if (sendRawToActiveTerminal(text)) {
+      showToast("已向终端粘贴内容", "success");
+      focusTerminalIme();
+    }
+    return;
+  }
   if (/[\r\n]/.test(text)) {
     openPasteModal(text);
     return;
   }
-  const rt = state.terminals.get(state.activeTabAssetId);
   if (sendRawToActiveTerminal(text)) {
     if (rt && !rt.tuiMode) {
-      rt.lineBuf += text;
-      state.suggestDismissed = false;
-      refreshSuggestions();
+      recordPrintableInput(rt, text);
     }
     showToast(`已粘贴 ${text.length} 个字符到终端`, "success");
     focusTerminalIme();
@@ -896,29 +1354,69 @@ function hideTermContextMenu() {
   $("term-context-menu")?.classList.add("hidden");
 }
 
-function renderTerminalLiveOnly() {
+function flushTerminalRender(rt) {
   const asset = getAsset(state.activeTabAssetId);
-  const rt = state.terminals.get(state.activeTabAssetId);
-  if (!asset || !rt) return;
+  if (!rt || !asset || state.terminals.get(state.activeTabAssetId) !== rt) return;
   const out = $("term-output");
+  if (!out) return;
   if (getTerminalSelectedText().length > 0) {
     rt.pendingRender = true;
     return;
   }
   rt.pendingRender = false;
-  const activeGhost = (!state.suggestDismissed && state.autoSuggestEnabled && !rt.tuiMode && rt.status === "open")
+  const wasNearBottom = out.scrollHeight - out.scrollTop - out.clientHeight <= 24;
+  const activeGhost = (
+    state.suggestMode !== "off"
+    && !state.suggestDismissed
+    && !rt.tuiMode
+    && !rt.sensitiveMode
+    && !rt.lineContainsSecret
+    && !rt.lineSyncBroken
+    && !rt.replMode
+    && rt.lineEchoConfirmed
+    && rt.status === "open"
+  )
     ? (state.suggestItems[state.suggestIndex]?.suffix || "")
     : "";
-  out.innerHTML = rt.buffer.renderHtml({
+
+  rt.buffer.syncToDom(out, {
     focused: state.termFocused,
     ghostSuffix: activeGhost,
   });
-  out.scrollTop = out.scrollHeight;
+
+  if (wasNearBottom || rt.forceScrollBottom) {
+    out.scrollTop = out.scrollHeight;
+    rt.forceScrollBottom = false;
+  }
+
+  positionImeInput();
+  if (state.suggestPopupOpen) {
+    positionSuggestPopup();
+  }
 
   const tuiBadge = $("wb-tui-badge");
   tuiBadge.className = `pill ${rt.tuiMode ? "pill-purple" : ""}`;
   tuiBadge.textContent = rt.tuiMode ? "TUI 旁路: ON" : "TUI 旁路: 待机";
   $("wb-blocked-badge").textContent = `已阻断 ${rt.blockedCount} 次`;
+  updateSuggestToolbarButton();
+}
+
+function scheduleTerminalRender(rt, { forceScroll = false } = {}) {
+  if (!rt) return;
+  if (forceScroll) rt.forceScrollBottom = true;
+  if (rt.renderScheduled) return;
+  rt.renderScheduled = true;
+  requestAnimationFrame(() => {
+    rt.renderScheduled = false;
+    flushTerminalRender(rt);
+  });
+}
+
+function renderTerminalLiveOnly({ forceScroll = false } = {}) {
+  const rt = state.terminals.get(state.activeTabAssetId);
+  if (!rt) return;
+  if (forceScroll) rt.forceScrollBottom = true;
+  flushTerminalRender(rt);
 }
 
 function renderWorkbenchTabsAndTerminal() {
@@ -941,6 +1439,8 @@ function renderWorkbenchTabsAndTerminal() {
     tab.onclick = (e) => {
       if (e.target.dataset.closeTab) return;
       state.activeTabAssetId = tab.dataset.tabId;
+      state.suggestDismissed = false;
+      clearSuggestionsUI();
       renderWorkbenchAll();
     };
   });
@@ -963,10 +1463,12 @@ function renderWorkbenchTabsAndTerminal() {
     $("wb-tui-badge").className = "pill";
     $("wb-tui-badge").textContent = "TUI 旁路: 待机";
     $("wb-blocked-badge").textContent = "已阻断 0 次";
-    $("term-output").textContent = "请选择左侧资产或按 ⌘K / Ctrl+K 建立 SSH 终端连接，然后直接在此终端区域键入命令（支持 Tab 联想、选中复制与粘贴）。";
+    delete $("term-output").dataset.termBufId;
+    $("term-output").textContent = "请选择左侧资产或按 ⌘K / Ctrl+K 建立 SSH 终端连接，然后直接在此终端区域键入命令（支持 → / Alt+Enter 补全、选中复制与粘贴）。";
     $("btn-toggle-sftp").disabled = true;
     $("sftp-drawer").classList.remove("open");
-    renderSuggestPopup();
+    clearSuggestionsUI();
+    updateSuggestToolbarButton();
     return;
   }
 
@@ -993,8 +1495,9 @@ function renderWorkbenchTabsAndTerminal() {
 
   $("btn-toggle-sftp").disabled = false;
   $("sftp-drawer").classList.toggle("open", state.sftpOpen);
-  refreshSuggestions();
-  renderTerminalLiveOnly();
+  updateSuggestToolbarButton();
+  scheduleSuggestionsUpdate(rt, { immediate: true });
+  renderTerminalLiveOnly({ forceScroll: true });
 }
 
 /* Linked SFTP Drawer */
@@ -2400,12 +2903,12 @@ function bindEvents() {
   ime.addEventListener("focus", () => {
     state.termFocused = true;
     collapseForTerminalFocus();
-    renderTerminalLiveOnly();
+    scheduleTerminalRender(state.terminals.get(state.activeTabAssetId));
   });
 
   ime.addEventListener("blur", () => {
     state.termFocused = false;
-    renderTerminalLiveOnly();
+    scheduleTerminalRender(state.terminals.get(state.activeTabAssetId));
   });
 
   ime.addEventListener("compositionstart", () => {
@@ -2419,11 +2922,9 @@ function bindEvents() {
     if (txt && sendRawToActiveTerminal(txt)) {
       const rt = state.terminals.get(state.activeTabAssetId);
       if (rt && !rt.tuiMode) {
-        rt.lineBuf += txt;
-        state.suggestDismissed = false;
-        refreshSuggestions();
+        recordPrintableInput(rt, txt);
       }
-      renderTerminalLiveOnly();
+      scheduleTerminalRender(rt, { forceScroll: true });
     }
   });
 
@@ -2435,18 +2936,9 @@ function bindEvents() {
     if (sendRawToActiveTerminal(txt)) {
       const rt = state.terminals.get(state.activeTabAssetId);
       if (rt && !rt.tuiMode) {
-        for (const ch of txt) {
-          if (ch === "\n" || ch === "\r") {
-            saveCommandHistory(rt.lineBuf);
-            rt.lineBuf = "";
-          } else {
-            rt.lineBuf += ch;
-          }
-        }
-        state.suggestDismissed = false;
-        refreshSuggestions();
+        recordPrintableInput(rt, txt);
       }
-      renderTerminalLiveOnly();
+      scheduleTerminalRender(rt, { forceScroll: true });
     }
   });
 
@@ -2467,8 +2959,6 @@ function bindEvents() {
 
     const key = e.key;
     const keyLower = key.toLowerCase();
-    const hasSuggest = state.autoSuggestEnabled && !rt.tuiMode && rt.status === "open"
-      && !state.suggestDismissed && state.suggestItems.length > 0;
 
     // Global / clipboard shortcuts take priority
     if ((e.metaKey || e.ctrlKey) && (keyLower === "k" || key === "\\")) {
@@ -2486,34 +2976,71 @@ function bindEvents() {
       return; // let paste event fire naturally
     }
 
-    if (hasSuggest && e.altKey && (key === "ArrowDown" || key === "ArrowUp")) {
+    // Ctrl+Space manually invokes suggestion popup (when not in TUI / sensitive mode)
+    if (e.ctrlKey && !e.metaKey && !e.altKey && (e.code === "Space" || key === " ")) {
+      e.preventDefault();
+      if (state.suggestMode === "off") {
+        showToast("当前命令联想已关闭，可在工具栏点击切换开启", "info");
+        return;
+      }
+      if (rt.lineSyncBroken) {
+        clearSuggestionsUI();
+        showToast("当前行已交由远端补全或行内编辑，回车后恢复本地联想", "info");
+        return;
+      }
+      if (!rt.tuiMode && !rt.sensitiveMode && !rt.lineContainsSecret && rt.status === "open") {
+        scheduleSuggestionsUpdate(rt, { immediate: true, manual: true });
+      }
+      return;
+    }
+
+    const suggestAllowed = state.suggestMode !== "off"
+      && !rt.tuiMode
+      && !rt.sensitiveMode
+      && !rt.lineContainsSecret
+      && rt.status === "open";
+    const hasSuggestList = suggestAllowed && state.suggestPopupOpen && !state.suggestDismissed && state.suggestItems.length > 0;
+    const canAcceptGhost = suggestAllowed
+      && !rt.lineSyncBroken
+      && !rt.replMode
+      && !state.suggestDismissed
+      && rt.lineEchoConfirmed
+      && Boolean(state.suggestItems[state.suggestIndex]?.suffix);
+
+    if (hasSuggestList && e.altKey && (key === "ArrowDown" || key === "ArrowUp")) {
       e.preventDefault();
       const delta = key === "ArrowDown" ? 1 : -1;
       state.suggestIndex = (state.suggestIndex + delta + state.suggestItems.length) % state.suggestItems.length;
       renderSuggestPopup();
-      renderTerminalLiveOnly();
+      scheduleTerminalRender(rt);
       return;
     }
 
-    if (hasSuggest && key === "Tab") {
-      e.preventDefault();
-      const picked = state.suggestItems[state.suggestIndex];
-      if (picked) acceptSuggestion(picked);
-      return;
+    if (e.altKey && !e.ctrlKey && !e.metaKey && key === "Enter" && suggestAllowed && !state.suggestDismissed && state.suggestItems.length > 0) {
+      if (hasSuggestList || canAcceptGhost) {
+        e.preventDefault();
+        acceptSuggestion(state.suggestItems[state.suggestIndex]);
+        return;
+      }
     }
 
-    if (hasSuggest && key === "ArrowRight" && state.suggestItems[state.suggestIndex]?.suffix) {
+    if (canAcceptGhost && !e.altKey && !e.ctrlKey && !e.metaKey && key === "ArrowRight") {
       e.preventDefault();
       acceptSuggestion(state.suggestItems[state.suggestIndex]);
       return;
     }
 
-    if (hasSuggest && key === "Escape") {
+    if (
+      suggestAllowed
+      && !state.suggestDismissed
+      && (state.suggestPopupOpen || (canAcceptGhost && state.suggestItems.length > 0))
+      && key === "Escape"
+    ) {
       e.preventDefault();
       e.stopPropagation();
       state.suggestDismissed = true;
-      renderSuggestPopup();
-      renderTerminalLiveOnly();
+      clearSuggestionsUI();
+      scheduleTerminalRender(rt);
       return;
     }
 
@@ -2522,10 +3049,13 @@ function bindEvents() {
       e.preventDefault();
       const code = keyLower.charCodeAt(0) - 96;
       sendRawToActiveTerminal(String.fromCharCode(code));
-      if (code === 0x03 || code === 0x15) {
-        rt.lineBuf = "";
-        refreshSuggestions();
-        renderTerminalLiveOnly();
+      if (code === 0x03 || code === 0x04 || code === 0x15) {
+        resetInputLineState(rt, { clearSensitive: true });
+        scheduleTerminalRender(rt);
+      } else if (!rt.tuiMode && (code === 0x01 || code === 0x05 || code === 0x0b || code === 0x12 || code === 0x17)) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
       }
       return;
     }
@@ -2534,26 +3064,48 @@ function bindEvents() {
       e.preventDefault();
       sendRawToActiveTerminal("\r");
       if (!rt.tuiMode) {
-        saveCommandHistory(rt.lineBuf);
-        rt.lineBuf = "";
-        state.suggestDismissed = false;
-        refreshSuggestions();
-        renderTerminalLiveOnly();
+        if (
+          !rt.sensitiveMode
+          && !rt.lineContainsSecret
+          && rt.lineEchoConfirmed
+          && !rt.lineSyncBroken
+          && !rt.replMode
+        ) {
+          saveCommandHistory(rt.lineBuf);
+        }
+        resetInputLineState(rt, { clearSensitive: true });
+        scheduleTerminalRender(rt, { forceScroll: true });
       }
     } else if (key === "Backspace") {
       e.preventDefault();
       sendRawToActiveTerminal("\x7f");
-      if (!rt.tuiMode && rt.lineBuf.length > 0) {
-        const chars = [...rt.lineBuf];
-        chars.pop();
-        rt.lineBuf = chars.join("");
-        state.suggestDismissed = false;
-        refreshSuggestions();
-        renderTerminalLiveOnly();
+      if (!rt.tuiMode && !rt.sensitiveMode) {
+        if (rt.lineBuf.length > 0) {
+          const chars = [...rt.lineBuf];
+          chars.pop();
+          rt.lineBuf = chars.join("");
+        }
+        if (rt.echoQueue.length > 0) {
+          rt.echoQueue.pop();
+        }
+        rt.lineContainsSecret = isSensitiveCommandLine(rt.lineBuf);
+        if (!rt.lineBuf || rt.lineContainsSecret) {
+          rt.lineEchoConfirmed = false;
+          clearSuggestionsUI();
+        } else if (!rt.lineSyncBroken && !state.suggestDismissed) {
+          scheduleSuggestionsUpdate(rt);
+        }
+        scheduleTerminalRender(rt, { forceScroll: true });
       }
     } else if (key === "Tab") {
+      // Tab 永久归还远端 Shell 原生补全
       e.preventDefault();
       sendRawToActiveTerminal("\t");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -2562,31 +3114,58 @@ function bindEvents() {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[A");
       if (!rt.tuiMode) {
-        rt.lineBuf = "";
-        refreshSuggestions();
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
       }
     } else if (key === "ArrowDown") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[B");
       if (!rt.tuiMode) {
-        rt.lineBuf = "";
-        refreshSuggestions();
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
       }
     } else if (key === "ArrowRight") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[C");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "ArrowLeft") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[D");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "Home") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[H");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "End") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[F");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "Delete") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[3~");
+      if (!rt.tuiMode) {
+        rt.lineSyncBroken = true;
+        clearSuggestionsUI();
+        scheduleTerminalRender(rt);
+      }
     } else if (key === "PageUp") {
       e.preventDefault();
       sendRawToActiveTerminal("\x1b[5~");
@@ -2615,15 +3194,15 @@ function bindEvents() {
     const rt = state.terminals.get(state.activeTabAssetId);
     if (!rt) return;
     rt.buffer.clear();
-    rt.lineBuf = "";
-    refreshSuggestions();
+    resetInputLineState(rt, { clearSensitive: false });
     renderTerminalLiveOnly();
     focusTerminalIme();
   };
 
   $("paste-modal-text").addEventListener("input", updatePasteModalMeta);
   $("btn-paste-send-pty").onclick = () => {
-    const raw = $("paste-modal-text").value;
+    const ta = $("paste-modal-text");
+    const raw = ta.value;
     if (!raw) {
       showToast("请先粘贴需要发送的内容", "warn");
       return;
@@ -2632,18 +3211,32 @@ function bindEvents() {
     if ($("paste-append-enter").checked && !normalized.endsWith("\r")) {
       normalized += "\r";
     }
+    const rt = state.terminals.get(state.activeTabAssetId);
+    const isSensitive = Boolean(
+      rt && (rt.sensitiveMode || detectSensitivePrompt(rt.buffer.getRecentPromptContext()).sensitive),
+    );
     if (sendRawToActiveTerminal(normalized)) {
+      ta.value = "";
+      updatePasteModalMeta();
+      if (rt) {
+        if (isSensitive) {
+          enterSensitiveMode(rt, "prompt");
+        } else if (!rt.tuiMode) {
+          rt.lineSyncBroken = true;
+          clearSuggestionsUI();
+        }
+      }
       closeAllOverlays();
       focusTerminalIme();
-      showToast(`已向终端发送 ${raw.length} 个字符`, "success");
+      showToast(isSensitive ? "已向终端发送内容" : `已向终端发送 ${raw.length} 个字符`, "success");
     }
   };
   $("btn-term-ctrlc").onclick = () => {
     const rt = state.terminals.get(state.activeTabAssetId);
     if (rt?.ws && rt.ws.readyState === WebSocket.OPEN) {
       rt.ws.send(new Uint8Array([0x03]));
-      rt.lineBuf = "";
-      refreshSuggestions();
+      resetInputLineState(rt, { clearSensitive: true });
+      scheduleTerminalRender(rt);
       focusTerminalIme();
     }
   };
@@ -2655,17 +3248,26 @@ function bindEvents() {
     if (rt?.ws) rt.ws.close();
   };
 
-  // Linked SFTP
+  // Suggest mode switcher & Linked SFTP
   $("btn-toggle-suggest").onclick = () => {
-    state.autoSuggestEnabled = !state.autoSuggestEnabled;
+    const rt = state.terminals.get(state.activeTabAssetId);
+    if (rt?.sensitiveMode) {
+      showToast("当前处于密码/口令输入保护状态，已自动禁止命令联想", "warn");
+      return;
+    }
+    const idx = SUGGEST_MODES.indexOf(state.suggestMode);
+    state.suggestMode = SUGGEST_MODES[(idx + 1) % SUGGEST_MODES.length];
+    saveSuggestMode(state.suggestMode);
     state.suggestDismissed = false;
     applyLayoutPanels();
-    refreshSuggestions();
-    renderTerminalLiveOnly();
-    showToast(
-      state.autoSuggestEnabled ? "已开启命令输入联想 (Tab / → 补全)" : "已关闭命令输入联想",
-      "info",
-    );
+    scheduleSuggestionsUpdate(rt, { immediate: true });
+    scheduleTerminalRender(rt);
+    const labelMap = {
+      popup: "已切换为「行内 + 停顿浮窗」联想（→ / Alt+Enter 采纳，Tab 归还远端）",
+      ghost: "已切换为「仅行内幽灵提示」（→ 采纳，Ctrl+Space 展开列表）",
+      off: "已关闭本地命令联想",
+    };
+    showToast(labelMap[state.suggestMode], "info");
   };
 
   $("btn-sftp-refresh").onclick = () => {
