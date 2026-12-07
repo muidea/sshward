@@ -1,5 +1,6 @@
 import {
   MiniTerminalBuffer,
+  advanceCastReplay,
   detectNonShellReplPrompt,
   detectSensitivePrompt,
   escapeHtml,
@@ -1703,7 +1704,7 @@ function parseCastJsonl(raw) {
           events.push({ t, type: "r", cols: c || width, rows: r || height });
         } else if (kind === "o") {
           if (payload.includes("[SSHWARD BLOCKED]") || payload.includes("[BASTION BLOCKED]")) blockedAt.push(t);
-          events.push({ t, type: "o", data: stripAnsiForDisplay(payload) });
+          events.push({ t, type: "o", data: payload });
         }
       }
     } catch (_) {}
@@ -1800,36 +1801,41 @@ function renderPlayerFrame() {
   $("player-scrubber").max = String(c.duration);
   $("player-scrubber").value = String(state.playerTime);
 
-  let cols = c.width;
-  let rows = c.height;
-  let out = "";
-  for (const ev of c.events) {
-    if (ev.t > state.playerTime) break;
-    if (ev.type === "r") {
-      cols = ev.cols;
-      rows = ev.rows;
+  const frame = advanceCastReplay(c, state.playerTime);
+  $("player-size-badge").textContent = `${frame.cols}x${frame.rows}`;
+  const castScreen = $("cast-screen");
+  if (frame.changed || !c._screenInitialized) {
+    const wasNearBottom = castScreen.scrollHeight - castScreen.scrollTop - castScreen.clientHeight <= 24;
+    if (frame.applied === 0) {
+      castScreen.innerHTML = `<div class="term-vrow" style="color:var(--text-muted);">(点击播放或拖动进度条查看终端录像输出)</div>`;
+    } else if (frame.html !== null) {
+      castScreen.innerHTML = frame.html;
     } else {
-      out += ev.data;
+      castScreen.innerHTML = c._replayBuf.renderHtml({ focused: false });
     }
+    if (!c._screenInitialized || frame.rebuilt || wasNearBottom) {
+      castScreen.scrollTop = castScreen.scrollHeight;
+    }
+    c._screenInitialized = true;
   }
-  $("player-size-badge").textContent = `${cols}x${rows}`;
-  $("cast-screen").textContent = out || "(点击播放或拖动进度条查看终端录像输出)";
-  $("cast-screen").scrollTop = $("cast-screen").scrollHeight;
-  $("cast-raw-box").textContent = c.raw;
 
-  const track = $("timeline-track");
-  track.querySelectorAll(".timeline-marker").forEach((m) => m.remove());
-  c.blockedAt.forEach((sec) => {
-    const pin = document.createElement("div");
-    pin.className = "timeline-marker";
-    pin.style.left = `${(sec / c.duration) * 100}%`;
-    pin.title = `高危命令阻断发生于 ${sec.toFixed(1)}s (点击跳转)`;
-    pin.onclick = () => {
-      state.playerTime = sec;
-      renderPlayerFrame();
-    };
-    track.appendChild(pin);
-  });
+  if (!c._metaRendered) {
+    $("cast-raw-box").textContent = c.raw;
+    const track = $("timeline-track");
+    track.querySelectorAll(".timeline-marker").forEach((m) => m.remove());
+    c.blockedAt.forEach((sec) => {
+      const pin = document.createElement("div");
+      pin.className = "timeline-marker";
+      pin.style.left = `${(sec / c.duration) * 100}%`;
+      pin.title = `高危命令阻断发生于 ${sec.toFixed(1)}s (点击跳转)`;
+      pin.onclick = () => {
+        state.playerTime = sec;
+        renderPlayerFrame();
+      };
+      track.appendChild(pin);
+    });
+    c._metaRendered = true;
+  }
 }
 
 function renderAuditEvents() {
@@ -3685,6 +3691,27 @@ setInterval(() => {
 function initPwaSupport() {
   const standaloneQuery = window.matchMedia("(display-mode: standalone)");
   const wcoQuery = window.matchMedia("(display-mode: window-controls-overlay)");
+  const syncWcoInsets = () => {
+    const root = document.documentElement;
+    const wco = navigator.windowControlsOverlay;
+    if (wco?.visible && typeof wco.getTitlebarAreaRect === "function") {
+      const rect = wco.getTitlebarAreaRect();
+      if (rect && rect.width > 0) {
+        const leftInset = Math.max(0, Math.round(rect.x || 0));
+        const rightInset = Math.max(0, Math.round(window.innerWidth - ((rect.x || 0) + rect.width)));
+        const barHeight = Math.max(0, Math.round(rect.height || 0));
+        root.classList.add("pwa-wco-active");
+        root.style.setProperty("--wco-inset-left", `${leftInset}px`);
+        root.style.setProperty("--wco-inset-right", `${rightInset}px`);
+        root.style.setProperty("--wco-bar-height", `${barHeight}px`);
+        return;
+      }
+    }
+    root.classList.remove("pwa-wco-active");
+    root.style.removeProperty("--wco-inset-left");
+    root.style.removeProperty("--wco-inset-right");
+    root.style.removeProperty("--wco-bar-height");
+  };
   const syncStandaloneFlag = () => {
     const isStandalone = Boolean(
       standaloneQuery.matches || wcoQuery.matches || window.navigator.standalone === true,
@@ -3693,10 +3720,13 @@ function initPwaSupport() {
     if (isStandalone) {
       $("btn-install-pwa")?.classList.add("hidden");
     }
+    syncWcoInsets();
   };
   syncStandaloneFlag();
   standaloneQuery.addEventListener?.("change", syncStandaloneFlag);
   wcoQuery.addEventListener?.("change", syncStandaloneFlag);
+  navigator.windowControlsOverlay?.addEventListener?.("geometrychange", syncWcoInsets);
+  window.addEventListener("resize", syncWcoInsets);
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});

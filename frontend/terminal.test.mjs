@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   MiniTerminalBuffer,
+  advanceCastReplay,
   detectNonShellReplPrompt,
   detectSensitivePrompt,
   getCommandSuggestions,
   isMaskedEchoChunk,
   isSensitiveCommandLine,
+  renderCastFrameHtml,
 } from "./src/terminal.js";
 
 test("detectSensitivePrompt identifies password, passphrase, and MFA/OTP prompts", () => {
@@ -205,4 +207,70 @@ test("isMaskedEchoChunk detects mask-only output without false-triggering on glo
   assert.equal(isMaskedEchoChunk("ls *", ["l", "s", " ", "*"]), false);
   assert.equal(isMaskedEchoChunk("*", ["*"]), false);
   assert.equal(isMaskedEchoChunk("", ["a"]), false);
+});
+
+test("renderCastFrameHtml replays PTY escapes, backspaces, BEL, and resizes cleanly", () => {
+  const cast = {
+    width: 80,
+    height: 24,
+    events: [
+      { t: 0.1, type: "o", data: "\x1b(B\x1b[32mroot@box\x1b[0m:~# cat ./serv\x07ice\x08\x08\x08\x1b[K" },
+      { t: 0.5, type: "o", data: "ices/\r\n" },
+      { t: 1.0, type: "r", cols: 120, rows: 36 },
+      { t: 1.2, type: "o", data: "ok\r\n" },
+    ],
+  };
+
+  const frame1 = renderCastFrameHtml(cast, 0.8);
+  assert.equal(frame1.cols, 80);
+  assert.equal(frame1.rows, 24);
+  assert.ok(!frame1.plainText.includes("\x07"));
+  assert.ok(!frame1.plainText.includes("\x08"));
+  assert.ok(frame1.plainText.includes("root@box:~# cat ./services/"));
+  assert.ok(frame1.html.includes("ansi-fg-32"));
+  assert.ok(!frame1.plainText.includes("ok"));
+
+  const frame2 = renderCastFrameHtml(cast, 1.5);
+  assert.equal(frame2.cols, 120);
+  assert.equal(frame2.rows, 36);
+  assert.ok(frame2.plainText.includes("ok"));
+});
+
+test("advanceCastReplay skips redundant renders on no-op ticks and resets on backward scrub", () => {
+  const cast = {
+    width: 80,
+    height: 24,
+    events: [
+      { t: 0.2, type: "o", data: "first\r\n" },
+      { t: 1.0, type: "r", cols: 100, rows: 30 },
+      { t: 1.5, type: "o", data: "second\r\n" },
+    ],
+  };
+
+  const s1 = advanceCastReplay(cast, 0.5);
+  assert.equal(s1.changed, true);
+  assert.equal(s1.rebuilt, true);
+  assert.ok(s1.plainText.includes("first"));
+
+  // Tick with no new events returns changed=false and html=null
+  const s2 = advanceCastReplay(cast, 0.8);
+  assert.equal(s2.changed, false);
+  assert.equal(s2.html, null);
+
+  // Forward past resize + second output
+  const s3 = advanceCastReplay(cast, 1.6);
+  assert.equal(s3.changed, true);
+  assert.equal(s3.rebuilt, false);
+  assert.equal(s3.cols, 100);
+  assert.equal(s3.rows, 30);
+  assert.ok(s3.plainText.includes("second"));
+
+  // Backward scrub resets buffer cleanly
+  const s4 = advanceCastReplay(cast, 0.3);
+  assert.equal(s4.changed, true);
+  assert.equal(s4.rebuilt, true);
+  assert.equal(s4.cols, 80);
+  assert.equal(s4.rows, 24);
+  assert.ok(s4.plainText.includes("first"));
+  assert.ok(!s4.plainText.includes("second"));
 });

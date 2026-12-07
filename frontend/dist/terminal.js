@@ -227,9 +227,12 @@ export class MiniTerminalBuffer {
     const p2 = nums[1] || 0;
 
     if (isPrivate) {
-      if ((cmd === "h" || cmd === "l") && cleanBody.split(";").includes("1049")) {
-        if (cmd === "h") this.#enterAltScreen();
-        else this.#leaveAltScreen();
+      if (cmd === "h" || cmd === "l") {
+        const codes = cleanBody.split(";");
+        if (codes.includes("1049") || codes.includes("1047") || codes.includes("47")) {
+          if (cmd === "h") this.#enterAltScreen();
+          else this.#leaveAltScreen();
+        }
       }
       return;
     }
@@ -331,6 +334,11 @@ export class MiniTerminalBuffer {
         continue;
       }
 
+      if (this.parserState === "esc_charset") {
+        this.parserState = "normal";
+        continue;
+      }
+
       if (this.parserState === "esc") {
         if (ch === "[") {
           this.parserState = "csi";
@@ -338,6 +346,8 @@ export class MiniTerminalBuffer {
         } else if (ch === "]") {
           this.parserState = "osc";
           this.oscEsc = false;
+        } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+          this.parserState = "esc_charset";
         } else {
           if (ch === "M") {
             this.cursorRow = Math.max(0, this.cursorRow - 1);
@@ -829,4 +839,52 @@ export function getCommandSuggestions(lineBuf, history = [], limit = 6, options 
   }
 
   return [...prefixMatches, ...subMatches].slice(0, limit);
+}
+
+export function advanceCastReplay(cast, targetTime) {
+  if (!cast) {
+    return { cols: 120, rows: 36, applied: 0, changed: false, rebuilt: false, html: null, plainText: "" };
+  }
+  const t = Number(targetTime) || 0;
+  let rebuilt = false;
+  if (!cast._replayBuf || t < (cast._replayTime ?? -1)) {
+    cast._replayBuf = new MiniTerminalBuffer(cast.width || 120, cast.height || 36);
+    cast._replayIdx = 0;
+    cast._replayCols = cast._replayBuf.cols;
+    cast._replayRows = cast._replayBuf.rows;
+    rebuilt = true;
+  }
+  const prevIdx = cast._replayIdx;
+  const events = cast.events || [];
+  while (cast._replayIdx < events.length && events[cast._replayIdx].t <= t) {
+    const ev = events[cast._replayIdx];
+    if (ev.type === "r") {
+      cast._replayCols = ev.cols;
+      cast._replayRows = ev.rows;
+      cast._replayBuf.resize(ev.cols, ev.rows);
+    } else if (ev.type === "o") {
+      cast._replayBuf.feed(ev.data);
+    }
+    cast._replayIdx += 1;
+  }
+  cast._replayTime = t;
+  const changed = rebuilt || cast._replayIdx !== prevIdx;
+  return {
+    cols: cast._replayCols,
+    rows: cast._replayRows,
+    applied: cast._replayIdx,
+    changed,
+    rebuilt,
+    html: changed ? cast._replayBuf.renderHtml({ focused: false }) : null,
+    plainText: cast._replayBuf.getPlainText(),
+  };
+}
+
+export function renderCastFrameHtml(cast, targetTime) {
+  const copy = {
+    width: cast?.width || 120,
+    height: cast?.height || 36,
+    events: cast?.events || [],
+  };
+  return advanceCastReplay(copy, targetTime);
 }
