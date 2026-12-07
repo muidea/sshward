@@ -820,11 +820,7 @@ impl Updater {
         let parent_dir = resolved.target_exe.parent().ok_or_else(|| {
             BastionError::Internal("target executable has no parent directory".into())
         })?;
-        let staged_path = parent_dir.join(format!(
-            ".{}.staging-{}",
-            resolved.platform.bin_name,
-            Uuid::new_v4()
-        ));
+        let staged_path = staged_binary_path(parent_dir, resolved.platform.bin_name);
         *staged_path_out = Some(staged_path.clone());
 
         let kind = resolved.platform.archive_kind;
@@ -1346,6 +1342,20 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn staged_binary_path(parent_dir: &Path, bin_name: &str) -> PathBuf {
+    let p = Path::new(bin_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bin_name);
+    let suffix = match p.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!(".{ext}"),
+        _ => String::new(),
+    };
+    parent_dir.join(format!(".{stem}.staging-{}{suffix}", Uuid::new_v4()))
+}
+
 fn install_staged_binary(staged_path: &Path, target_exe: &Path) -> BastionResult<()> {
     #[cfg(unix)]
     {
@@ -1595,5 +1605,18 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 *./sshward-v0.3
         assert!(matches_expected_version("sshward v0.3.0\n", "0.3.0"));
         assert!(!matches_expected_version("sshward 10.3.0\n", "0.3.0"));
         assert!(!matches_expected_version("sshward 0.3.0-rc1\n", "0.3.0"));
+    }
+
+    #[test]
+    fn staged_binary_path_preserves_exe_extension() {
+        let win = staged_binary_path(Path::new("/opt/sshward"), "sshward.exe");
+        let win_name = win.file_name().unwrap().to_string_lossy();
+        assert!(win_name.starts_with(".sshward.staging-"));
+        assert!(win_name.ends_with(".exe"));
+
+        let unix = staged_binary_path(Path::new("/opt/sshward"), "sshward");
+        let unix_name = unix.file_name().unwrap().to_string_lossy();
+        assert!(unix_name.starts_with(".sshward.staging-"));
+        assert!(!unix_name.ends_with(".exe"));
     }
 }

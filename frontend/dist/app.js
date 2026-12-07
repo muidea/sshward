@@ -2377,17 +2377,37 @@ function isActiveUpdatePhase(phase) {
   return ["checking", "downloading", "verifying", "extracting", "installing", "restarting"].includes(phase);
 }
 
+const OFFLINE_BACKEND_MSG = "无法连接 SSHWard 后端服务，请确认服务已启动或正在重启";
+
+function isNetworkFetchError(err) {
+  return err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(err?.message || ""));
+}
+
 async function fetchHealthzVersion() {
   try {
     const resp = await fetch("/healthz", { cache: "no-store" });
-    if (!resp.ok) return;
+    if (!resp.ok) return false;
     const data = await resp.json();
     if (data?.version) {
       state.appVersion = String(data.version);
+      const label = `v${state.appVersion}`;
       const verEl = $("sidebar-version");
-      if (verEl) verEl.textContent = `v${state.appVersion}`;
+      if (verEl) verEl.textContent = label;
+      const loginVerEl = $("login-version");
+      if (loginVerEl) loginVerEl.textContent = label;
     }
-  } catch (_) {}
+    const loginErr = $("login-error");
+    if (loginErr && loginErr.textContent === OFFLINE_BACKEND_MSG) {
+      loginErr.textContent = "";
+    }
+    return true;
+  } catch (_) {
+    const loginErr = $("login-error");
+    if (!state.currentUser && loginErr && !loginErr.textContent) {
+      loginErr.textContent = OFFLINE_BACKEND_MSG;
+    }
+    return false;
+  }
 }
 
 function updateTopbarUpdateButton() {
@@ -2657,7 +2677,7 @@ function bindEvents() {
       $("login-totp").value = "";
       await enterConsole(data.user);
     } catch (err) {
-      $("login-error").textContent = err.message;
+      $("login-error").textContent = isNetworkFetchError(err) ? OFFLINE_BACKEND_MSG : err.message;
     }
   };
 
@@ -3701,8 +3721,16 @@ function initPwaSupport() {
 applyTheme(state.themeMode, state.themeAccent);
 initPwaSupport();
 bindEvents();
+fetchHealthzVersion();
 if (state.token) {
   api("/api/v1/auth/me")
     .then((user) => enterConsole(user))
-    .catch(() => forceLogout(""));
+    .catch((err) => {
+      if (isNetworkFetchError(err)) {
+        const loginErr = $("login-error");
+        if (loginErr) loginErr.textContent = OFFLINE_BACKEND_MSG;
+        return;
+      }
+      forceLogout("");
+    });
 }

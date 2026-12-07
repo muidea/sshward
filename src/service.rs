@@ -189,6 +189,15 @@ pub fn validate_service_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// 构造 Windows 服务延迟拉起命令（无内部双引号，避免 MSVC/cmd.exe 转义破坏）
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_windows_service_restart_cmd(service_name: &str) -> Result<String> {
+    validate_service_name(service_name)?;
+    Ok(format!(
+        "for /L %i in (1,1,5) do (ping 127.0.0.1 -n 4 >NUL & sc.exe start {service_name} >NUL 2>&1 && exit /b 0)"
+    ))
+}
+
 /// 优雅停机完成后执行跨平台自重启
 pub fn trigger_self_restart(
     service_mode: bool,
@@ -221,18 +230,20 @@ pub fn trigger_self_restart(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
         if service_mode {
-            validate_service_name(service_name)?;
-            let cmd_line = format!(
-                "for /L %i in (1,1,5) do (ping 127.0.0.1 -n 3 >NUL & sc.exe start \"{}\" >NUL 2>&1 && exit /b 0)",
-                service_name
-            );
+            let cmd_line = build_windows_service_restart_cmd(service_name)?;
             tracing::info!(service = %service_name, "scheduling delayed Windows service restart");
             Command::new("cmd.exe")
-                .args(["/C", &cmd_line])
-                .creation_flags(CREATE_NO_WINDOW)
+                .raw_arg("/C")
+                .raw_arg(&cmd_line)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                 .spawn()
                 .context("failed to spawn delayed Windows service restart helper")?;
             return Ok(());
@@ -243,6 +254,7 @@ pub fn trigger_self_restart(
         Command::new(exe_path)
             .args(&args)
             .current_dir(initial_cwd)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .with_context(|| format!("failed to spawn updated binary {}", exe_path.display()))?;
         Ok(())
@@ -467,7 +479,7 @@ pub fn service_status(service_name: &str, user_scope: bool) -> Result<()> {
 #[cfg(windows)]
 pub fn run_windows_service<F>(service_name: &str, runner: F) -> Result<()>
 where
-    F: FnOnce(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>) -> Result<()>
+    F: FnOnce(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>) -> Result<bool>
         + Send
         + 'static,
 {
@@ -484,6 +496,8 @@ where
     const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
     const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
     const SERVICE_CONTROL_INTERROGATE: u32 = 0x0000_0004;
+    const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+    const UPDATE_RESTART_SERVICE_EXIT_CODE: u32 = 75;
 
     #[repr(C)]
     struct ServiceStatus {
@@ -527,7 +541,7 @@ where
                 dyn FnOnce(
                         tokio::sync::oneshot::Sender<()>,
                         tokio::sync::oneshot::Receiver<()>,
-                    ) -> Result<()>
+                    ) -> Result<bool>
                     + Send,
             >,
         >,
@@ -535,7 +549,14 @@ where
 
     static CTX: Mutex<Option<WinServiceCtx>> = Mutex::new(None);
 
-    fn set_state(handle: isize, state: u32, accepted: u32, exit_code: u32, wait_hint: u32) {
+    fn set_state(
+        handle: isize,
+        state: u32,
+        accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        wait_hint: u32,
+    ) {
         if handle == 0 {
             return;
         }
@@ -543,8 +564,8 @@ where
             dw_service_type: SERVICE_WIN32_OWN_PROCESS,
             dw_current_state: state,
             dw_controls_accepted: accepted,
-            dw_win32_exit_code: exit_code,
-            dw_service_specific_exit_code: 0,
+            dw_win32_exit_code: win32_exit_code,
+            dw_service_specific_exit_code: service_specific_exit_code,
             dw_check_point: 0,
             dw_wait_hint: wait_hint,
         };
@@ -565,7 +586,7 @@ where
                 if let Ok(mut guard) = CTX.lock()
                     && let Some(ctx) = guard.as_mut()
                 {
-                    set_state(ctx.status_handle, SERVICE_STOP_PENDING, 0, 0, 25000);
+                    set_state(ctx.status_handle, SERVICE_STOP_PENDING, 0, 0, 0, 25000);
                     if let Some(tx) = ctx.shutdown_tx.take() {
                         let _ = tx.send(());
                     }
@@ -594,7 +615,7 @@ where
                 )
             };
             ctx.status_handle = h;
-            set_state(h, SERVICE_START_PENDING, 0, 0, 10000);
+            set_state(h, SERVICE_START_PENDING, 0, 0, 0, 10000);
             let (tx, rx) = tokio::sync::oneshot::channel();
             ctx.shutdown_tx = Some(tx);
             (ctx.name_wide.clone(), ctx.runner.take(), rx)
@@ -616,6 +637,7 @@ where
                     SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
                     0,
                     0,
+                    0,
                 );
             }
         });
@@ -626,13 +648,33 @@ where
         };
         let _ = monitor_thread.join();
 
-        if let Err(ref err) = res {
-            tracing::error!(error = %err, "windows service exited with error");
-            append_service_error_log(None, &format!("windows service error: {err:#}"));
-        }
+        let (win32_exit_code, svc_exit_code) = match res {
+            Ok(false) => (0, 0),
+            Ok(true) => {
+                tracing::info!(
+                    code = UPDATE_RESTART_SERVICE_EXIT_CODE,
+                    "windows service exiting with update-restart status for SCM recovery"
+                );
+                (
+                    ERROR_SERVICE_SPECIFIC_ERROR,
+                    UPDATE_RESTART_SERVICE_EXIT_CODE,
+                )
+            }
+            Err(ref err) => {
+                tracing::error!(error = %err, "windows service exited with error");
+                append_service_error_log(None, &format!("windows service error: {err:#}"));
+                (ERROR_SERVICE_SPECIFIC_ERROR, 1)
+            }
+        };
 
-        let exit_code = if res.is_ok() { 0 } else { 1066 };
-        set_state(handle, SERVICE_STOPPED, 0, exit_code, 0);
+        set_state(
+            handle,
+            SERVICE_STOPPED,
+            0,
+            win32_exit_code,
+            svc_exit_code,
+            0,
+        );
     }
 
     let mut name_wide: Vec<u16> = service_name.encode_utf16().collect();
@@ -744,5 +786,13 @@ mod tests {
         assert!(validate_service_name("").is_err());
         assert!(validate_service_name("SSHWard\" & calc").is_err());
         assert!(validate_service_name("svc name").is_err());
+    }
+
+    #[test]
+    fn build_windows_service_restart_cmd_omits_quotes_and_rejects_invalid_names() {
+        let cmd = build_windows_service_restart_cmd("SSHWard").unwrap();
+        assert!(cmd.contains("sc.exe start SSHWard"));
+        assert!(!cmd.contains('"'));
+        assert!(build_windows_service_restart_cmd("SSHWard\" & calc").is_err());
     }
 }

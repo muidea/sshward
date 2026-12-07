@@ -246,10 +246,16 @@ fn main() -> Result<()> {
                 Some(ready_tx),
                 Some(shutdown_rx),
             )?;
-            if restart {
-                service::trigger_self_restart(true, &svc_name, &exe_for_svc, &initial_cwd)?;
+            if restart
+                && let Err(err) =
+                    service::trigger_self_restart(true, &svc_name, &exe_for_svc, &initial_cwd)
+            {
+                tracing::warn!(
+                    error = %err,
+                    "fallback Windows service restart helper failed; relying on SCM recovery"
+                );
             }
-            Ok(())
+            Ok(restart)
         });
     }
 
