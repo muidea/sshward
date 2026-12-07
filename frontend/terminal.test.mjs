@@ -5,10 +5,13 @@ import {
   advanceCastReplay,
   detectNonShellReplPrompt,
   detectSensitivePrompt,
+  extractCommandFromPromptRow,
   getCommandSuggestions,
   isMaskedEchoChunk,
+  isNormalShellPrompt,
   isSensitiveCommandLine,
   renderCastFrameHtml,
+  stripAnsiForEcho,
 } from "./src/terminal.js";
 
 test("detectSensitivePrompt identifies password, passphrase, and MFA/OTP prompts", () => {
@@ -273,4 +276,93 @@ test("advanceCastReplay skips redundant renders on no-op ticks and resets on bac
   assert.equal(s4.rows, 24);
   assert.ok(s4.plainText.includes("first"));
   assert.ok(!s4.plainText.includes("second"));
+});
+
+test("detectSensitivePrompt avoids false positives on Windows prompts and mid-command colons/redirects", () => {
+  const safeCases = [
+    { prevRowText: "Your password was updated successfully", cursorPrefixText: "PS C:\\Users\\admin> ", cursorRowText: "PS C:\\Users\\admin> " },
+    { prevRowText: "API token created", cursorPrefixText: "C:\\Users\\admin>", cursorRowText: "C:\\Users\\admin>" },
+    { prevRowText: "Enter password to continue", cursorPrefixText: "root@host:~$ curl http:", cursorRowText: "root@host:~$ curl http:" },
+    { prevRowText: "passwd file modified", cursorPrefixText: "root@host:~$ cat a >", cursorRowText: "root@host:~$ cat a >" },
+    { prevRowText: "token secret key", cursorPrefixText: "ops@prod:~/app$ docker run -p 80:", cursorRowText: "ops@prod:~/app$ docker run -p 80:" },
+  ];
+  for (const ctx of safeCases) {
+    assert.equal(detectSensitivePrompt(ctx).sensitive, false, `unexpected lock for: ${ctx.cursorPrefixText}`);
+  }
+});
+
+test("extractCommandFromPromptRow recovers command after shell prompt at line end only", () => {
+  assert.equal(extractCommandFromPromptRow("root@host:~# docker ps", "root@host:~# docker ps"), "docker ps");
+  assert.equal(extractCommandFromPromptRow("[ops@web logs]$ tail -f ", "[ops@web logs]$ tail -f "), "tail -f ");
+  assert.equal(extractCommandFromPromptRow("PS C:\\Users\\admin> dir ", "PS C:\\Users\\admin> dir "), "dir ");
+  assert.equal(extractCommandFromPromptRow("root@host:~# ", "root@host:~# "), "");
+  // Mid-line cursor must not extract
+  assert.equal(extractCommandFromPromptRow("root@host:~# git", "root@host:~# git status"), null);
+  // REPL / sensitive prompts must return null
+  assert.equal(extractCommandFromPromptRow("mysql> select 1", "mysql> select 1"), null);
+  assert.equal(extractCommandFromPromptRow("Password: abc", "Password: abc"), null);
+});
+
+test("getCommandSuggestions supports sudo prefix, expanded catalog, and secret blocking", () => {
+  const sudoMatches = getCommandSuggestions("sudo sys", [], 6);
+  assert.ok(sudoMatches.some((m) => m.cmd === "sudo systemctl status " && m.suffix === "temctl status "));
+
+  // Expanded catalog commands match without history
+  assert.ok(getCommandSuggestions("vi", [], 6).some((m) => m.cmd === "vim "));
+  assert.ok(getCommandSuggestions("ps -e", [], 6).some((m) => m.cmd.startsWith("ps -ef")));
+  assert.ok(getCommandSuggestions("docker i", [], 6).some((m) => m.cmd === "docker images"));
+  assert.ok(getCommandSuggestions("git p", [], 6).some((m) => m.cmd === "git pull"));
+
+  // Sensitive commands remain blocked even with sudo prefix
+  assert.deepEqual(getCommandSuggestions("sudo passwd root", [], 6), []);
+  assert.deepEqual(getCommandSuggestions("export SECRET_KEY=abc", [], 6), []);
+});
+
+test("stripAnsiForEcho removes CSI, OSC, charset, and 2-byte ESC sequences", () => {
+  const raw = "\x1b]0;title\x07\x1b(B\x1b[32mops@box\x1b[0m:~$ \x1b=docker ps\r\n";
+  assert.equal(stripAnsiForEcho(raw), "ops@box:~$ docker ps\n");
+});
+
+test("MiniTerminalBuffer cursorPrefixRaw preserves Tab-completed trailing spaces and handles spaced prompts", () => {
+  const buf = new MiniTerminalBuffer(80, 12);
+  buf.feed("root@host:~# systemctl ");
+  const ctx1 = buf.getRecentPromptContext();
+  assert.equal(ctx1.cursorPrefixRaw, "root@host:~# systemctl ");
+  assert.equal(extractCommandFromPromptRow(ctx1.cursorPrefixRaw, ctx1.cursorRowText), "systemctl ");
+
+  buf.feed("\r\nops@box:~/my repo (main)$ docker ");
+  const ctx2 = buf.getRecentPromptContext();
+  assert.equal(extractCommandFromPromptRow(ctx2.cursorPrefixRaw, ctx2.cursorRowText), "docker ");
+
+  // Cursor moved left 3 chars (mid-line edit): must return null
+  buf.feed("\x1b[3D");
+  const ctx3 = buf.getRecentPromptContext();
+  assert.equal(extractCommandFromPromptRow(ctx3.cursorPrefixRaw, ctx3.cursorRowText), null);
+});
+
+test("isNormalShellPrompt only matches true empty shell prompts and rejects arbitrary trailing symbols", () => {
+  const validPrompts = [
+    "root@host:~# ",
+    "ops@box:~/my repo (main)$ ",
+    "[ops@web /etc]# ",
+    "PS C:\\Users\\admin> ",
+    "❯ ",
+    "~ % ",
+  ];
+  for (const p of validPrompts) {
+    assert.equal(isNormalShellPrompt(p), true, `expected true for shell prompt: ${p}`);
+  }
+
+  const invalidPrompts = [
+    "Enter OTP: 123#",
+    "Downloading 45%",
+    "Password#",
+    "foo bar $",
+    "user@host: password: abc#",
+    "mysql> ",
+    "postgres=# ",
+  ];
+  for (const p of invalidPrompts) {
+    assert.equal(isNormalShellPrompt(p), false, `expected false for non-prompt: ${p}`);
+  }
 });

@@ -471,18 +471,24 @@ export class MiniTerminalBuffer {
     return this.#rowText(this.screen[this.cursorRow]);
   }
 
-  getCursorPrefixText() {
+  getCursorPrefixRaw() {
     const row = this.screen[this.cursorRow];
     const end = Math.max(0, Math.min(this.cursorCol, row.length));
     let s = "";
     for (let c = 0; c < end; c += 1) s += row[c].ch;
-    return s.replace(/\s+$/, "");
+    return s;
+  }
+
+  getCursorPrefixText() {
+    return this.getCursorPrefixRaw().replace(/\s+$/, "");
   }
 
   getRecentPromptContext() {
+    const cursorPrefixRaw = this.getCursorPrefixRaw();
     return {
       cursorRowText: this.getCursorRowText(),
-      cursorPrefixText: this.getCursorPrefixText(),
+      cursorPrefixText: cursorPrefixRaw.replace(/\s+$/, ""),
+      cursorPrefixRaw,
       prevRowText: this.cursorRow > 0 ? this.#rowText(this.screen[this.cursorRow - 1]) : "",
     };
   }
@@ -645,57 +651,158 @@ export class MiniTerminalBuffer {
   }
 }
 
+export function stripAnsiForEcho(raw) {
+  return String(raw || "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[()][A-Za-z0-9]/g, "")
+    .replace(/\x1b[=>78MDEc]/g, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "");
+}
+
 export const COMMAND_CATALOG = [
   { cmd: "ls -la", desc: "列出目录详细信息" },
+  { cmd: "ls -lht", desc: "按修改时间倒序列出文件" },
   { cmd: "ll", desc: "快捷长格式目录列表" },
   { cmd: "pwd", desc: "显示当前工作目录" },
+  { cmd: "cd ..", desc: "返回上一级目录" },
   { cmd: "cd /var/log", desc: "切换至系统日志目录" },
+  { cmd: "cd /etc", desc: "切换至系统配置目录" },
+  { cmd: "cat ", desc: "查看文件完整内容" },
+  { cmd: "less ", desc: "分页浏览文件内容" },
+  { cmd: "head -n 50 ", desc: "查看文件前 50 行" },
+  { cmd: "tail -n 100 ", desc: "查看文件后 100 行" },
+  { cmd: "tail -f /var/log/syslog", desc: "实时追踪系统日志" },
+  { cmd: "vim ", desc: "使用 Vim 编辑文件" },
+  { cmd: "vi ", desc: "使用 Vi 编辑文件" },
+  { cmd: "nano ", desc: "使用 Nano 编辑文件" },
+  { cmd: "mkdir -p ", desc: "递归创建目录" },
+  { cmd: "cp -a ", desc: "归档复制文件或目录" },
+  { cmd: "mv ", desc: "移动或重命名文件" },
+  { cmd: "chmod +x ", desc: "赋予文件可执行权限" },
+  { cmd: "chown -R ", desc: "递归修改属主与属组" },
+  { cmd: "ln -s ", desc: "创建软链接" },
+  { cmd: "stat ", desc: "查看文件元数据信息" },
+  { cmd: "wc -l ", desc: "统计行数" },
+  { cmd: "sort ", desc: "对输出进行排序" },
+  { cmd: "uniq -c", desc: "统计去重计数" },
+  { cmd: "awk ", desc: "按列提取或处理文本" },
+  { cmd: "sed -n ", desc: "按行过滤或查看文本" },
+  { cmd: "xargs ", desc: "将标准输入转为命令行参数" },
+  { cmd: "grep -rn ", desc: "递归检索文件内容" },
+  { cmd: "find . -maxdepth 3 -name ", desc: "按文件名查找" },
+  { cmd: "tar -czvf ", desc: "打包压缩目录" },
+  { cmd: "tar -xzvf ", desc: "解压 tar.gz 文件" },
+  { cmd: "tar -tf ", desc: "查看 tar 压缩包内容" },
+  { cmd: "unzip ", desc: "解压 zip 压缩包" },
+  { cmd: "zip -r ", desc: "打包压缩 zip 文件" },
+  { cmd: "sha256sum ", desc: "计算文件 SHA256 校验值" },
+  { cmd: "md5sum ", desc: "计算文件 MD5 校验值" },
   { cmd: "whoami", desc: "查看当前登录用户" },
   { cmd: "id", desc: "查看 UID/GID 及所属组" },
+  { cmd: "sudo -i", desc: "切换为 root 登录 Shell" },
+  { cmd: "sudo su -", desc: "以 root 身份切换环境" },
+  { cmd: "su - ", desc: "切换系统用户" },
   { cmd: "uname -a", desc: "查看内核与系统架构" },
+  { cmd: "cat /etc/os-release", desc: "查看发行版版本" },
+  { cmd: "hostname", desc: "查看主机名" },
+  { cmd: "hostnamectl", desc: "查看或管理主机名信息" },
   { cmd: "uptime", desc: "查看运行时间与系统负载" },
+  { cmd: "date", desc: "查看系统当前时间" },
+  { cmd: "timedatectl", desc: "查看时钟与时区状态" },
+  { cmd: "who", desc: "查看当前登录终端" },
+  { cmd: "w", desc: "查看在线用户及正在执行的命令" },
+  { cmd: "last -n 20", desc: "查看最近 20 条登录记录" },
   { cmd: "free -h", desc: "查看内存使用情况" },
+  { cmd: "free -m", desc: "以 MB 为单位查看内存" },
   { cmd: "df -h", desc: "查看磁盘挂载与占用" },
   { cmd: "du -sh *", desc: "统计当前目录大小" },
+  { cmd: "lsblk", desc: "列出块设备与分区" },
+  { cmd: "blkid", desc: "查看块设备 UUID 与文件系统" },
+  { cmd: "mount | column -t", desc: "对齐查看当前挂载点" },
   { cmd: "top", desc: "实时查看进程与 CPU 占用" },
   { cmd: "htop", desc: "交互式系统资源监控" },
   { cmd: "ps aux | grep ", desc: "过滤运行中的进程" },
+  { cmd: "ps -ef | grep ", desc: "按全格式过滤进程" },
+  { cmd: "kill -9 ", desc: "强制终止指定 PID 进程" },
+  { cmd: "pkill -f ", desc: "按命令行模式终止进程" },
+  { cmd: "pgrep -af ", desc: "按模式检索进程 PID 与命令" },
+  { cmd: "lsof -i :", desc: "查看端口占用详情" },
+  { cmd: "vmstat 1 5", desc: "采样 CPU/内存/IO 状态" },
+  { cmd: "iostat -xz 1", desc: "采样磁盘 IO 延迟" },
+  { cmd: "dmesg -T | tail -n 50", desc: "查看最近内核日志" },
+  { cmd: "lsmod", desc: "列出已加载内核模块" },
+  { cmd: "sysctl -a | grep ", desc: "查询内核运行参数" },
   { cmd: "ss -tulpn", desc: "查看监听端口与进程" },
   { cmd: "netstat -tulpn", desc: "查看网络连接与监听" },
   { cmd: "ip addr", desc: "查看网卡与 IP 地址" },
   { cmd: "ip route", desc: "查看系统路由表" },
   { cmd: "ping -c 4 ", desc: "测试网络连通性" },
+  { cmd: "ssh ", desc: "发起 SSH 远端连接" },
+  { cmd: "scp ", desc: "通过 SSH 复制远端文件" },
+  { cmd: "rsync -avz ", desc: "增量同步文件或目录" },
+  { cmd: "wget ", desc: "从 URL 下载文件" },
   { cmd: "curl -i ", desc: "发送 HTTP 请求并显示响应头" },
+  { cmd: "curl -sS ", desc: "静默发送 HTTP 请求并展示错误" },
+  { cmd: "curl -kL ", desc: "忽略证书校验并跟随重定向" },
+  { cmd: "nc -zv ", desc: "探测 TCP 端口连通性" },
+  { cmd: "telnet ", desc: "测试 TCP 端口连通性" },
+  { cmd: "traceroute ", desc: "追踪网络路由跳点" },
+  { cmd: "mtr ", desc: "实时网络质量与丢包诊断" },
   { cmd: "dig ", desc: "DNS 解析诊断" },
-  { cmd: "tail -f /var/log/syslog", desc: "实时追踪系统日志" },
+  { cmd: "nslookup ", desc: "查询域名解析记录" },
+  { cmd: "iptables -L -n -v", desc: "查看 iptables 防火墙规则" },
+  { cmd: "ufw status verbose", desc: "查看 UFW 防火墙状态" },
+  { cmd: "firewall-cmd --list-all", desc: "查看 firewalld 规则" },
   { cmd: "journalctl -xeu ", desc: "查看服务错误日志" },
+  { cmd: "journalctl -f -u ", desc: "实时追踪指定服务日志" },
   { cmd: "journalctl -n 100 --no-pager", desc: "查看最近 100 条系统日志" },
   { cmd: "systemctl status ", desc: "检查 systemd 服务状态" },
+  { cmd: "systemctl start ", desc: "启动 systemd 服务" },
+  { cmd: "systemctl stop ", desc: "停止 systemd 服务" },
   { cmd: "systemctl restart ", desc: "重启 systemd 服务" },
+  { cmd: "systemctl enable ", desc: "设置服务开机自启" },
+  { cmd: "systemctl is-active ", desc: "检查服务是否处于运行态" },
   { cmd: "systemctl daemon-reload", desc: "重载 systemd 配置" },
   { cmd: "systemctl list-units --failed", desc: "查看异常服务单元" },
+  { cmd: "service ", desc: "传统 SysV 服务管理命令" },
+  { cmd: "apt update && apt upgrade -y", desc: "更新并升级 APT 软件包" },
+  { cmd: "apt install -y ", desc: "使用 APT 安装软件包" },
+  { cmd: "yum install -y ", desc: "使用 YUM 安装软件包" },
+  { cmd: "dnf install -y ", desc: "使用 DNF 安装软件包" },
+  { cmd: "dpkg -l | grep ", desc: "检索已安装 DEB 软件包" },
+  { cmd: "rpm -qa | grep ", desc: "检索已安装 RPM 软件包" },
   { cmd: "docker ps -a", desc: "列出所有容器" },
+  { cmd: "docker images", desc: "列出本地 Docker 镜像" },
   { cmd: "docker logs -f --tail 100 ", desc: "追踪容器日志输出" },
   { cmd: "docker exec -it ", desc: "进入容器交互终端" },
+  { cmd: "docker restart ", desc: "重启指定容器" },
+  { cmd: "docker stop ", desc: "停止指定容器" },
+  { cmd: "docker start ", desc: "启动已停止容器" },
+  { cmd: "docker inspect ", desc: "查看容器或镜像详细元数据" },
+  { cmd: "docker stats --no-stream", desc: "查看容器实时资源占用" },
   { cmd: "docker compose ps", desc: "查看 Compose 服务状态" },
+  { cmd: "docker compose up -d", desc: "后台启动 Compose 服务" },
+  { cmd: "docker compose logs -f ", desc: "追踪 Compose 服务日志" },
   { cmd: "docker system df", desc: "查看 Docker 磁盘占用" },
   { cmd: "kubectl get pods -A", desc: "查看全命名空间 Pod" },
+  { cmd: "kubectl get svc -A", desc: "查看全命名空间 Service" },
+  { cmd: "kubectl get deploy -A", desc: "查看全命名空间 Deployment" },
   { cmd: "kubectl get nodes -o wide", desc: "查看集群节点详情" },
+  { cmd: "kubectl get events --sort-by=.lastTimestamp", desc: "按时间查看集群事件" },
   { cmd: "kubectl logs -f ", desc: "追踪 Pod 日志" },
   { cmd: "kubectl describe pod ", desc: "查看 Pod 事件详情" },
   { cmd: "kubectl exec -it ", desc: "进入 Pod 容器" },
   { cmd: "nginx -t", desc: "检查 Nginx 配置语法" },
   { cmd: "nginx -s reload", desc: "平滑重载 Nginx 配置" },
   { cmd: "git status", desc: "查看 Git 工作区状态" },
+  { cmd: "git diff", desc: "查看工作区代码差异" },
+  { cmd: "git pull", desc: "拉取远端最新提交" },
+  { cmd: "git push", desc: "推送本地提交到远端" },
+  { cmd: "git branch -a", desc: "列出本地与远端分支" },
+  { cmd: "git checkout ", desc: "切换分支或恢复文件" },
   { cmd: "git log --oneline -n 20", desc: "查看最近提交历史" },
-  { cmd: "grep -rn ", desc: "递归检索文件内容" },
-  { cmd: "find . -maxdepth 3 -name ", desc: "按文件名查找" },
-  { cmd: "tar -czvf ", desc: "打包压缩目录" },
-  { cmd: "tar -xzvf ", desc: "解压 tar.gz 文件" },
-  { cmd: "cat /etc/os-release", desc: "查看发行版版本" },
-  { cmd: "lsof -i :", desc: "查看端口占用详情" },
-  { cmd: "vmstat 1 5", desc: "采样 CPU/内存/IO 状态" },
-  { cmd: "iostat -xz 1", desc: "采样磁盘 IO 延迟" },
   { cmd: "crontab -l", desc: "查看定时任务列表" },
   { cmd: "env", desc: "查看当前环境变量" },
   { cmd: "history | tail -n 30", desc: "查看最近命令历史" },
@@ -723,6 +830,30 @@ export function detectNonShellReplPrompt(promptLine) {
   return REPL_PROMPT_PATTERNS.some((rx) => rx.test(trimmed));
 }
 
+export function isNormalShellPrompt(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed || detectNonShellReplPrompt(trimmed)) return false;
+  return matchShellPromptCommand(trimmed) === "";
+}
+
+const SHELL_PROMPT_EXTRACT_RES = [
+  /^(?:\([^)]+\)\s*)?(?:\[[^\]]+@[^\]]+\]|[\w.+-]+@[\w.-]+(?::[^\s$#%❯➜\r\n][^$#%❯➜\r\n]{0,119})?)\s*[$#%❯➜](?:\s+(.*)|\s*)$/,
+  /^(?:\([^)]+\)\s*)?(?:bash|zsh|sh|ash|dash|ksh|fish)(?:-[\d.]+)?[$#%](?:\s+(.*)|\s*)$/i,
+  /^(?:PS\s+)?[A-Za-z]:\\[^>\r\n]*>(?:\s+(.*)|\s*)$/,
+  /^(?:[^\s$#%❯➜]+(?:\s+[^\s$#%❯➜]+){0,3}\s+)?[❯➜](?:\s+(.*)|\s*)$/,
+  /^(?:\[[^\]]+\]|[~\/][\w./-]*)\s*[$#%](?:\s+(.*)|\s*)$/,
+];
+
+function matchShellPromptCommand(line) {
+  const raw = String(line || "").trimStart();
+  if (!raw) return null;
+  for (const rx of SHELL_PROMPT_EXTRACT_RES) {
+    const m = raw.match(rx);
+    if (m) return m[1] ?? "";
+  }
+  return null;
+}
+
 const PASSWORD_PROMPT_RE = /(?:\[sudo\]\s*password|'s\s+password|\b(?:enter|current|old|new|retype|confirm|login|root|admin|sudo|ssh|vault|become|db|database|unix|pem|private\s+key)?\s*(?:pass(?:word|phrase|code)|pass\s+phrase|passwd)\b|\benter\s+pin\b|\bpin\s+for\b)/i;
 const MFA_PROMPT_RE = /(?:\b(?:verification|auth(?:entication)?|security|sms|2fa|mfa|totp|otp|dynamic|google\s+authenticator)\s*code\b|\b(?:otp|totp|mfa|2fa|passcode)\b|\bduo\s+passcode\b|\b(?:access|api|auth|personal|vault|bearer|secret)\s*(?:token|key)\b|\bsecret\s*(?:access\s*)?key\b|\btoken\s*\(will be hidden\)|\bunlock\s+(?:keychain|vault|keyring)\b)/i;
 const CN_PASSWORD_PROMPT_RE = /(?:密码|口令|私钥密码|登录密码|旧密码|新密码|确认密码)(?:\s*[（(\[][^）)\]]{0,24}[）)\]])?\s*[:：?？>]\s*$/;
@@ -735,8 +866,13 @@ export function detectSensitivePrompt(ctx) {
   ).trimEnd();
   if (!active) return { sensitive: false, reason: "" };
 
-  // 正常 Shell 提示符（如 root@host:/etc/password# 或 user@box:~/secret$）直接排除，避免目录名误报
-  if (/[$#%❯➜]\s*$/.test(active) || detectNonShellReplPrompt(active)) {
+  // 正常 Shell 提示符（如 root@host:/etc/password#、user@box:~/secret$、PS C:\Users\admin>）及 REPL 提示符直接排除，避免误报
+  if (isNormalShellPrompt(active) || detectNonShellReplPrompt(active)) {
+    return { sensitive: false, reason: "" };
+  }
+
+  // 已在正常 Shell 提示符后输入命令时（例如 curl http: 或 cat a >），不因上一行历史输出含敏感词而误锁
+  if (matchShellPromptCommand(active) !== null) {
     return { sensitive: false, reason: "" };
   }
 
@@ -745,7 +881,7 @@ export function detectSensitivePrompt(ctx) {
   }
 
   const prev = typeof ctx === "string" ? "" : String(ctx?.prevRowText || "").trim();
-  const combined = prev ? `${prev} ${active}`.trim() : active;
+  const combined = prev && active.length <= 28 ? `${prev} ${active}`.trim() : active;
 
   if (CN_MFA_PROMPT_RE.test(active) || MFA_PROMPT_RE.test(active) || MFA_PROMPT_RE.test(combined)) {
     return { sensitive: true, reason: "prompt", kind: "mfa" };
@@ -758,6 +894,16 @@ export function detectSensitivePrompt(ctx) {
     return { sensitive: true, reason: "prompt", kind: "password" };
   }
   return { sensitive: false, reason: "" };
+}
+
+export function extractCommandFromPromptRow(cursorPrefixText, cursorRowText) {
+  const prefix = String(cursorPrefixText ?? "");
+  const row = String(cursorRowText ?? prefix);
+  if (!prefix || prefix.trimEnd() !== row.trimEnd()) return null;
+  if (detectNonShellReplPrompt(prefix) || detectSensitivePrompt(prefix).sensitive) {
+    return null;
+  }
+  return matchShellPromptCommand(prefix);
 }
 
 const SENSITIVE_COMMAND_PATTERNS = [
@@ -809,6 +955,7 @@ export function getCommandSuggestions(lineBuf, history = [], limit = 6, options 
   const pushCandidate = (cmd, desc, source) => {
     const normalized = String(cmd || "").trimStart();
     if (!normalized || seen.has(normalized) || normalized === active) return;
+    if (isSensitiveCommandLine(normalized)) return;
     seen.add(normalized);
     const lower = normalized.toLowerCase();
     if (lower.startsWith(qLower)) {
@@ -835,6 +982,25 @@ export function getCommandSuggestions(lineBuf, history = [], limit = 6, options 
   if (includeCatalog) {
     for (const item of COMMAND_CATALOG) {
       pushCandidate(item.cmd, item.desc, "常用");
+    }
+  }
+
+  const sudoMatch = active.match(/^sudo\s+(.+)$/i);
+  if (sudoMatch) {
+    const inner = sudoMatch[1];
+    if (inner.trim().length >= minLength) {
+      for (const h of history) {
+        if (isSensitiveCommandLine(h)) continue;
+        const cleanH = String(h || "").trimStart();
+        if (/^sudo\s+/i.test(cleanH)) continue;
+        pushCandidate(`sudo ${cleanH}`, "最近执行记录 (sudo)", "历史");
+      }
+      if (includeCatalog) {
+        for (const item of COMMAND_CATALOG) {
+          if (/^sudo\s+/i.test(item.cmd)) continue;
+          pushCandidate(`sudo ${item.cmd}`, item.desc, "常用");
+        }
+      }
     }
   }
 

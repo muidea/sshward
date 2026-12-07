@@ -1,4 +1,4 @@
-const CACHE_NAME = "sshward-shell-v7";
+const CACHE_NAME = "sshward-shell-v8";
 const APP_SHELL = [
   "/",
   "/index.html",

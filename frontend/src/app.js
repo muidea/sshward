@@ -5,9 +5,12 @@ import {
   detectSensitivePrompt,
   escapeHtml,
   extractActiveCommandPrefix,
+  extractCommandFromPromptRow,
   getCommandSuggestions,
   isMaskedEchoChunk,
+  isNormalShellPrompt,
   isSensitiveCommandLine,
+  stripAnsiForEcho,
 } from "./terminal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -83,7 +86,6 @@ const state = {
   suggestDismissed: false,
   suggestPopupOpen: false,
   suggestTimer: null,
-  suggestGhostTimer: null,
   lastPtySize: { cols: 120, rows: 36 },
 
   cmdHistory: loadSavedHistory(),
@@ -249,11 +251,7 @@ function formatBytes(n) {
 }
 
 function stripAnsiForDisplay(raw) {
-  return raw
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "");
+  return stripAnsiForEcho(raw);
 }
 
 function updateBadges() {
@@ -651,11 +649,15 @@ async function connectTerminalWs(assetId) {
             }, 250);
           }
         }
+        const wasTui = rt.tuiMode;
         rt.buffer.feed(chunk);
         rt.tuiMode = rt.buffer.altScreen;
         if (rt.tuiMode) {
           if (state.activeTabAssetId === assetId) clearSuggestionsUI();
         } else {
+          if (wasTui) {
+            resetInputLineState(rt, { clearSensitive: false });
+          }
           observeRemoteOutputForInput(rt, chunk);
         }
       }
@@ -876,10 +878,6 @@ function clearSuggestionsUI() {
     clearTimeout(state.suggestTimer);
     state.suggestTimer = null;
   }
-  if (state.suggestGhostTimer) {
-    clearTimeout(state.suggestGhostTimer);
-    state.suggestGhostTimer = null;
-  }
   state.suggestItems = [];
   state.suggestIndex = 0;
   state.suggestPopupOpen = false;
@@ -947,14 +945,13 @@ function recordPrintableInput(rt, text) {
 
   for (const ch of text) {
     if (ch === "\r" || ch === "\n") {
-      if (
-        !rt.sensitiveMode
-        && !rt.lineContainsSecret
-        && rt.lineEchoConfirmed
-        && !rt.lineSyncBroken
-        && !rt.replMode
-      ) {
-        saveCommandHistory(rt.lineBuf);
+      if (!rt.sensitiveMode && !rt.lineContainsSecret && !rt.replMode) {
+        const cmdToSave = (!rt.lineSyncBroken && rt.lineEchoConfirmed)
+          ? rt.lineBuf
+          : extractCommandFromPromptRow(rt.buffer.getCursorRowText(), rt.buffer.getCursorRowText());
+        if (cmdToSave && !isSensitiveCommandLine(cmdToSave)) {
+          saveCommandHistory(cmdToSave);
+        }
       }
       resetInputLineState(rt, { clearSensitive: true });
       continue;
@@ -976,7 +973,7 @@ function recordPrintableInput(rt, text) {
         if (!rt.tuiMode && !rt.sensitiveMode && rt.echoQueue.length >= 2 && !rt.lineEchoConfirmed) {
           enterSensitiveMode(rt, "no-echo");
         }
-      }, 400);
+      }, 800);
     }
   }
 
@@ -991,28 +988,29 @@ function recordPrintableInput(rt, text) {
 
 function observeRemoteOutputForInput(rt, chunk) {
   if (!rt || rt.tuiMode) return;
-  const visible = stripAnsiForDisplay(chunk);
+  const visible = stripAnsiForEcho(chunk);
   const hasNewline = visible.includes("\n");
   const promptCtx = rt.buffer.getRecentPromptContext();
   const sens = detectSensitivePrompt(promptCtx);
 
   if (detectNonShellReplPrompt(promptCtx.cursorPrefixText)) {
     rt.replMode = true;
-  } else if (hasNewline) {
+  } else if (hasNewline || isNormalShellPrompt(promptCtx.cursorPrefixText)) {
     rt.replMode = false;
   }
 
-  if (sens.sensitive) {
+  if (sens.sensitive && !(rt.lineEchoConfirmed && rt.lineBuf.length > 0 && !hasNewline)) {
     enterSensitiveMode(rt, "prompt");
     return;
   }
 
   if (rt.sensitiveMode) {
     if (rt.sensitiveReason === "prompt") {
-      // Prompt 锁定态仅在换行切到非敏感新行时解除；同行的明文回显（如 MFA/OTP）绝不解除锁定
-      if (hasNewline && rt.echoQueue.length === 0) {
+      // Prompt 锁定态仅在换行或切回正常 Shell 提示符时解除；同行的明文回显（如 MFA/OTP）绝不解除锁定
+      if ((hasNewline || isNormalShellPrompt(promptCtx.cursorPrefixText)) && rt.echoQueue.length === 0) {
         rt.sensitiveMode = false;
         rt.sensitiveReason = "";
+        rt.lineContainsSecret = false;
         if (state.terminals.get(state.activeTabAssetId) === rt) {
           updateSuggestToolbarButton();
         }
@@ -1020,9 +1018,10 @@ function observeRemoteOutputForInput(rt, chunk) {
       return;
     }
     if (rt.sensitiveReason === "masked-echo") {
-      if (hasNewline) {
+      if (hasNewline || isNormalShellPrompt(promptCtx.cursorPrefixText)) {
         rt.sensitiveMode = false;
         rt.sensitiveReason = "";
+        rt.lineContainsSecret = false;
         if (state.terminals.get(state.activeTabAssetId) === rt) {
           updateSuggestToolbarButton();
         }
@@ -1031,8 +1030,15 @@ function observeRemoteOutputForInput(rt, chunk) {
     }
   }
 
+  const wasEchoConfirmed = rt.lineEchoConfirmed;
+  let resyncedFromBuffer = false;
   const echoChars = visible.replace(/[\x00-\x1f\x7f]/g, "");
-  if (rt.echoQueue.length > 0 && echoChars.length > 0) {
+  const bufferCmd = extractCommandFromPromptRow(promptCtx.cursorPrefixRaw, promptCtx.cursorRowText);
+  const bufferMatchesLine = rt.lineBuf.length > 0
+    && bufferCmd !== null
+    && bufferCmd.length > 0
+    && bufferCmd.endsWith(rt.lineBuf);
+  if (rt.echoQueue.length > 0 && (echoChars.length > 0 || bufferMatchesLine)) {
     if (isMaskedEchoChunk(echoChars, rt.echoQueue.map((q) => q.ch))) {
       enterSensitiveMode(rt, "masked-echo");
       return;
@@ -1046,10 +1052,19 @@ function observeRemoteOutputForInput(rt, chunk) {
         matchedAny = true;
       }
     }
+    if (!matchedAny && bufferMatchesLine) {
+      rt.echoQueue = [];
+      matchedAny = true;
+    }
     if (matchedAny) {
       if (rt.sensitiveMode && rt.sensitiveReason === "no-echo") {
         rt.sensitiveMode = false;
         rt.sensitiveReason = "";
+        if (bufferCmd !== null) {
+          rt.lineBuf = bufferCmd;
+          resyncedFromBuffer = true;
+        }
+        rt.lineContainsSecret = isSensitiveCommandLine(rt.lineBuf);
         if (state.terminals.get(state.activeTabAssetId) === rt) {
           updateSuggestToolbarButton();
         }
@@ -1059,15 +1074,36 @@ function observeRemoteOutputForInput(rt, chunk) {
         clearTimeout(rt.echoNoEchoTimer);
         rt.echoNoEchoTimer = null;
       }
-      if (state.terminals.get(state.activeTabAssetId) === rt) {
-        scheduleSuggestionsUpdate(rt);
-      }
     }
-  } else if (rt.sensitiveMode && rt.sensitiveReason === "no-echo" && hasNewline) {
+  } else if (
+    rt.sensitiveMode
+    && rt.sensitiveReason === "no-echo"
+    && (hasNewline || isNormalShellPrompt(promptCtx.cursorPrefixText))
+  ) {
     rt.sensitiveMode = false;
     rt.sensitiveReason = "";
+    rt.lineContainsSecret = false;
     if (state.terminals.get(state.activeTabAssetId) === rt) {
       updateSuggestToolbarButton();
+    }
+  }
+
+  if (!rt.sensitiveMode && !rt.replMode && !rt.tuiMode && rt.lineSyncBroken) {
+    if (bufferCmd !== null) {
+      rt.lineBuf = bufferCmd;
+      rt.lineSyncBroken = false;
+      rt.lineContainsSecret = isSensitiveCommandLine(bufferCmd);
+      rt.lineEchoConfirmed = bufferCmd.length > 0;
+      rt.echoQueue = [];
+      resyncedFromBuffer = true;
+    }
+  }
+
+  if (state.terminals.get(state.activeTabAssetId) === rt && ((!wasEchoConfirmed && rt.lineEchoConfirmed) || resyncedFromBuffer)) {
+    if (rt.lineContainsSecret) {
+      clearSuggestionsUI();
+    } else {
+      scheduleSuggestionsUpdate(rt);
     }
   }
 }
@@ -1115,9 +1151,10 @@ function positionSuggestPopup() {
 
   const spaceBelow = stageRect.height - relBottom - 10;
   const spaceAbove = relTop - 10;
-  const top = (spaceBelow >= ph || spaceBelow >= spaceAbove)
-    ? Math.min(stageRect.height - ph - 8, relBottom + 6)
-    : Math.max(8, relTop - ph - 6);
+  const rawTop = (spaceBelow >= ph || spaceBelow >= spaceAbove)
+    ? relBottom + 6
+    : relTop - ph - 6;
+  const top = Math.max(8, Math.min(Math.max(8, stageRect.height - ph - 8), rawTop));
   const left = Math.max(10, Math.min(stageRect.width - pw - 10, relLeft));
 
   popup.style.top = `${Math.round(top)}px`;
@@ -1179,10 +1216,6 @@ function scheduleSuggestionsUpdate(rt, { immediate = false, manual = false } = {
     clearTimeout(state.suggestTimer);
     state.suggestTimer = null;
   }
-  if (state.suggestGhostTimer) {
-    clearTimeout(state.suggestGhostTimer);
-    state.suggestGhostTimer = null;
-  }
 
   if (
     state.suggestMode === "off"
@@ -1224,16 +1257,55 @@ function scheduleSuggestionsUpdate(rt, { immediate = false, manual = false } = {
     return;
   }
 
-  // 连续输入期间立刻隐藏浮窗避免闪烁，仅在停顿后显示
-  if (state.suggestPopupOpen) {
-    state.suggestPopupOpen = false;
-    renderSuggestPopup();
+  const prefixItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
+    minLength: 2,
+    allowSubstring: false,
+    includeCatalog: true,
+  });
+  let popupItems = [];
+  if (
+    state.suggestMode === "popup"
+    && prefixItems.length === 0
+    && extractActiveCommandPrefix(rt.lineBuf).trim().length >= 3
+  ) {
+    popupItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
+      minLength: 3,
+      allowSubstring: true,
+      includeCatalog: true,
+    });
+  }
+  const items = prefixItems.length > 0 ? prefixItems : popupItems;
+  state.suggestItems = items;
+  state.suggestIndex = 0;
+  scheduleTerminalRender(rt);
+
+  if (state.suggestMode !== "popup") {
+    if (state.suggestPopupOpen) {
+      state.suggestPopupOpen = false;
+      renderSuggestPopup();
+    }
+    return;
   }
 
-  const updateGhostOnly = () => {
+  if (items.length === 0) {
+    if (state.suggestPopupOpen) {
+      state.suggestPopupOpen = false;
+      renderSuggestPopup();
+    }
+    return;
+  }
+
+  if (state.suggestPopupOpen || immediate) {
+    state.suggestPopupOpen = true;
+    renderSuggestPopup();
+    return;
+  }
+
+  state.suggestTimer = setTimeout(() => {
+    state.suggestTimer = null;
     if (
       state.terminals.get(state.activeTabAssetId) !== rt
-      || state.suggestMode === "off"
+      || state.suggestMode !== "popup"
       || rt.tuiMode
       || rt.sensitiveMode
       || rt.lineContainsSecret
@@ -1241,56 +1313,14 @@ function scheduleSuggestionsUpdate(rt, { immediate = false, manual = false } = {
       || rt.replMode
       || state.suggestDismissed
       || !rt.lineEchoConfirmed
+      || state.suggestItems.length === 0
     ) {
-      clearSuggestionsUI();
-      scheduleTerminalRender(rt);
       return;
     }
-    state.suggestItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
-      minLength: 2,
-      allowSubstring: false,
-      includeCatalog: true,
-    });
-    state.suggestIndex = 0;
+    state.suggestPopupOpen = true;
+    renderSuggestPopup();
     scheduleTerminalRender(rt);
-  };
-
-  if (immediate) {
-    updateGhostOnly();
-  } else {
-    state.suggestGhostTimer = setTimeout(() => {
-      state.suggestGhostTimer = null;
-      updateGhostOnly();
-    }, 120);
-  }
-
-  if (state.suggestMode === "popup") {
-    state.suggestTimer = setTimeout(() => {
-      state.suggestTimer = null;
-      if (
-        state.terminals.get(state.activeTabAssetId) !== rt
-        || state.suggestMode !== "popup"
-        || rt.tuiMode
-        || rt.sensitiveMode
-        || rt.lineContainsSecret
-        || rt.lineSyncBroken
-        || rt.replMode
-        || state.suggestDismissed
-        || !rt.lineEchoConfirmed
-      ) {
-        return;
-      }
-      state.suggestItems = getCommandSuggestions(rt.lineBuf, state.cmdHistory, 6, {
-        minLength: 2,
-        allowSubstring: false,
-        includeCatalog: true,
-      });
-      state.suggestIndex = 0;
-      state.suggestPopupOpen = state.suggestItems.length > 0;
-      renderSuggestPopup();
-      scheduleTerminalRender(rt);
-    }, immediate ? 0 : 250);
-  }
+  }, 150);
 }
 
 function acceptSuggestion(item) {
@@ -3132,14 +3162,13 @@ function bindEvents() {
       e.preventDefault();
       sendRawToActiveTerminal("\r");
       if (!rt.tuiMode) {
-        if (
-          !rt.sensitiveMode
-          && !rt.lineContainsSecret
-          && rt.lineEchoConfirmed
-          && !rt.lineSyncBroken
-          && !rt.replMode
-        ) {
-          saveCommandHistory(rt.lineBuf);
+        if (!rt.sensitiveMode && !rt.lineContainsSecret && !rt.replMode) {
+          const cmdToSave = (!rt.lineSyncBroken && rt.lineEchoConfirmed)
+            ? rt.lineBuf
+            : extractCommandFromPromptRow(rt.buffer.getCursorRowText(), rt.buffer.getCursorRowText());
+          if (cmdToSave && !isSensitiveCommandLine(cmdToSave)) {
+            saveCommandHistory(cmdToSave);
+          }
         }
         resetInputLineState(rt, { clearSensitive: true });
         scheduleTerminalRender(rt, { forceScroll: true });
