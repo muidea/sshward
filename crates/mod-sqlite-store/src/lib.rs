@@ -310,4 +310,65 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1);
     }
+
+    #[tokio::test]
+    async fn begin_immediate_waits_for_concurrent_writer_without_sqlite_busy() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("concurrent.db");
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5000));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(INIT_SCHEMA_SQL).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO vault_meta (key_version, kdf_salt, kdf_params_json, created_at) VALUES (1, X'00112233445566778899AABBCCDDEEFF', '{}', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO credentials (id, name, auth_type, username, key_version, dek_enc, payload_enc, created_at, updated_at) VALUES ('c1', 'c1', 'password', 'root', 1, X'01', X'01', 1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (tx_ready_s, tx_ready_r) = tokio::sync::oneshot::channel();
+        let pool_a = pool.clone();
+        let writer_a = tokio::spawn(async move {
+            let mut tx = pool_a.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("INSERT INTO credentials (id, name, auth_type, username, key_version, dek_enc, payload_enc, created_at, updated_at) VALUES ('c-temp', 'c-temp', 'password', 'root', 1, X'01', X'01', 1, 1)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let _ = tx_ready_s.send(());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            tx.rollback().await.unwrap();
+        });
+
+        tx_ready_r.await.unwrap();
+        let mut tx_b = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM credentials WHERE name = 'c2'")
+            .fetch_optional(&mut *tx_b)
+            .await
+            .unwrap();
+        assert!(exists.is_none());
+        sqlx::query("INSERT INTO credentials (id, name, auth_type, username, key_version, dek_enc, payload_enc, created_at, updated_at) VALUES ('c2', 'c2', 'password', 'root', 1, X'01', X'01', 1, 1)")
+            .execute(&mut *tx_b)
+            .await
+            .unwrap();
+        tx_b.commit().await.unwrap();
+        writer_a.await.unwrap();
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+    }
 }

@@ -650,7 +650,7 @@ impl SshRouterInner {
         .bind(sealed.created_at)
         .execute(&mut **tx)
         .await
-        .map_err(|e| BastionError::Conflict(format!("create inline credential failed: {e}")))?;
+        .map_err(|e| BastionError::from_sqlx_write("create inline credential failed", e))?;
 
         Ok(sealed.id)
     }
@@ -763,16 +763,22 @@ impl SshRouterService for SshRouterInner {
         let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".into());
 
         let lease = self.sqlite.acquire()?;
-        let mut tx = lease.0.pool().begin().await?;
+        let mut tx = lease.0.pool().begin_with("BEGIN IMMEDIATE").await?;
         let credential_id = match req.credential {
-            Some(inline) => {
-                self.insert_inline_credential_tx(&mut tx, &name, inline)
-                    .await?
-            }
+            Some(inline) => match self
+                .insert_inline_credential_tx(&mut tx, &name, inline)
+                .await
+            {
+                Ok(cid) => cid,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            },
             None => cred_id_opt.unwrap(),
         };
 
-        sqlx::query(
+        if let Err(e) = sqlx::query(
             "INSERT INTO assets (id, name, host, port, credential_id, proxy_chain_json, tags_json, terminal_lang, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -788,7 +794,10 @@ impl SshRouterService for SshRouterInner {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|e| BastionError::Conflict(format!("create asset failed: {e}")))?;
+        {
+            let _ = tx.rollback().await;
+            return Err(BastionError::from_sqlx_write("create asset failed", e));
+        }
 
         tx.commit().await?;
 
@@ -859,16 +868,24 @@ impl SshRouterService for SshRouterInner {
         let now = Utc::now().timestamp();
 
         let lease = self.sqlite.acquire()?;
-        let mut tx = lease.0.pool().begin().await?;
+        let mut tx = lease.0.pool().begin_with("BEGIN IMMEDIATE").await?;
         let new_cred = match req.credential {
             Some(inline) => {
-                self.insert_inline_credential_tx(&mut tx, &new_name, inline)
-                    .await?
+                match self
+                    .insert_inline_credential_tx(&mut tx, &new_name, inline)
+                    .await
+                {
+                    Ok(cid) => cid,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                }
             }
             None => cred_id_opt.unwrap_or(existing.credential_id),
         };
 
-        sqlx::query(
+        if let Err(e) = sqlx::query(
             "UPDATE assets
              SET name = ?, host = ?, port = ?, credential_id = ?, proxy_chain_json = ?, tags_json = ?, terminal_lang = ?, updated_at = ?
              WHERE id = ?",
@@ -884,7 +901,10 @@ impl SshRouterService for SshRouterInner {
         .bind(asset_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| BastionError::Conflict(format!("update asset failed: {e}")))?;
+        {
+            let _ = tx.rollback().await;
+            return Err(BastionError::from_sqlx_write("update asset failed", e));
+        }
 
         tx.commit().await?;
 
@@ -911,7 +931,7 @@ impl SshRouterService for SshRouterInner {
             .bind(asset_id)
             .execute(lease.0.pool())
             .await
-            .map_err(|e| BastionError::Conflict(format!("cannot delete asset: {e}")))?;
+            .map_err(|e| BastionError::from_sqlx_write("cannot delete asset", e))?;
         if res.rows_affected() == 0 {
             return Err(BastionError::NotFound("asset not found".into()));
         }

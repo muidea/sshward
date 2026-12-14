@@ -402,7 +402,7 @@ impl VaultService for AuthVaultInner {
         .bind(now)
         .execute(lease.0.pool())
         .await
-        .map_err(|e| BastionError::Conflict(format!("create user failed: {e}")))?;
+        .map_err(|e| BastionError::from_sqlx_write("create user failed", e))?;
 
         Ok(CreateUserResponse {
             user: UserPublic {
@@ -540,14 +540,19 @@ impl VaultService for AuthVaultInner {
         let now = Utc::now().timestamp();
         let evt_id = Uuid::new_v4().to_string();
         let lease = self.sqlite.acquire()?;
-        let mut tx = lease.0.pool().begin().await?;
-        sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-            .bind(&new_hash)
-            .bind(now)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
+        let mut tx = lease.0.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Err(e) =
+            sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+                .bind(&new_hash)
+                .bind(now)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+        {
+            let _ = tx.rollback().await;
+            return Err(e.into());
+        }
+        if let Err(e) = sqlx::query(
             "INSERT INTO audit_events (id, session_id, user_id, asset_id, event_type, detail_json, client_ip, created_at)
              VALUES (?, NULL, ?, NULL, 'password_changed', '{\"self_service\":true}', ?, ?)",
         )
@@ -556,7 +561,11 @@ impl VaultService for AuthVaultInner {
         .bind(client_ip)
         .bind(now)
         .execute(&mut *tx)
-        .await?;
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(e.into());
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -567,7 +576,7 @@ impl VaultService for AuthVaultInner {
             .bind(user_id)
             .execute(lease.0.pool())
             .await
-            .map_err(|e| BastionError::Conflict(format!("cannot delete user: {e}")))?;
+            .map_err(|e| BastionError::from_sqlx_write("cannot delete user", e))?;
         if res.rows_affected() == 0 {
             return Err(BastionError::NotFound("user not found".into()));
         }
@@ -594,15 +603,19 @@ impl VaultService for AuthVaultInner {
 
     async fn update_grants(&self, user_id: &str, grants: Vec<GrantEntry>) -> BastionResult<()> {
         let lease = self.sqlite.acquire()?;
-        let mut tx = lease.0.pool().begin().await?;
-        sqlx::query("DELETE FROM user_asset_grants WHERE user_id = ?")
+        let mut tx = lease.0.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Err(e) = sqlx::query("DELETE FROM user_asset_grants WHERE user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
-            .await?;
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(e.into());
+        }
 
         let now = Utc::now().timestamp();
         for g in grants {
-            sqlx::query(
+            if let Err(e) = sqlx::query(
                 "INSERT INTO user_asset_grants (user_id, asset_id, allow_sftp, created_at) VALUES (?, ?, ?, ?)",
             )
             .bind(user_id)
@@ -610,7 +623,11 @@ impl VaultService for AuthVaultInner {
             .bind(if g.allow_sftp { 1 } else { 0 })
             .bind(now)
             .execute(&mut *tx)
-            .await?;
+            .await
+            {
+                let _ = tx.rollback().await;
+                return Err(BastionError::from_sqlx_write("update grants failed", e));
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -698,7 +715,7 @@ impl VaultService for AuthVaultInner {
         .bind(sealed.created_at)
         .execute(lease.0.pool())
         .await
-        .map_err(|e| BastionError::Conflict(format!("create credential failed: {e}")))?;
+        .map_err(|e| BastionError::from_sqlx_write("create credential failed", e))?;
 
         Ok(CredentialSummary {
             id: sealed.id,
@@ -788,7 +805,7 @@ impl VaultService for AuthVaultInner {
         .bind(credential_id)
         .execute(lease.0.pool())
         .await
-        .map_err(|e| BastionError::Conflict(format!("update credential failed: {e}")))?;
+        .map_err(|e| BastionError::from_sqlx_write("update credential failed", e))?;
 
         Ok(CredentialSummary {
             id: credential_id.to_string(),
@@ -807,7 +824,7 @@ impl VaultService for AuthVaultInner {
             .bind(credential_id)
             .execute(lease.0.pool())
             .await
-            .map_err(|e| BastionError::Conflict(format!("cannot delete credential: {e}")))?;
+            .map_err(|e| BastionError::from_sqlx_write("cannot delete credential", e))?;
         if res.rows_affected() == 0 {
             return Err(BastionError::NotFound("credential not found".into()));
         }

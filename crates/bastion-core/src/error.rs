@@ -39,6 +39,17 @@ pub enum BastionError {
     Internal(String),
 }
 
+impl BastionError {
+    pub fn from_sqlx_write(context: &str, err: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(ref db_err) = err
+            && (db_err.is_unique_violation() || db_err.is_foreign_key_violation())
+        {
+            return Self::Conflict(format!("{context}: {err}"));
+        }
+        Self::Database(format!("{context}: {err}"))
+    }
+}
+
 impl From<sqlx::Error> for BastionError {
     fn from(err: sqlx::Error) -> Self {
         match err {
@@ -68,5 +79,20 @@ impl From<BastionError> for FrameworkError {
             }
             other => FrameworkError::InvalidConfig(other.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BastionError;
+
+    #[test]
+    fn from_sqlx_write_maps_only_constraint_violations_to_conflict() {
+        let non_constraint =
+            BastionError::from_sqlx_write("write failed", sqlx::Error::PoolTimedOut);
+        assert!(matches!(non_constraint, BastionError::Database(_)));
+
+        let not_found = BastionError::from_sqlx_write("write failed", sqlx::Error::RowNotFound);
+        assert!(matches!(not_found, BastionError::Database(_)));
     }
 }
