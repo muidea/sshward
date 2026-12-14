@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MiniTerminalBuffer,
   advanceCastReplay,
+  charDisplayWidth,
   detectNonShellReplPrompt,
   detectSensitivePrompt,
   extractCommandFromPromptRow,
@@ -365,4 +366,82 @@ test("isNormalShellPrompt only matches true empty shell prompts and rejects arbi
   for (const p of invalidPrompts) {
     assert.equal(isNormalShellPrompt(p), false, `expected false for non-prompt: ${p}`);
   }
+});
+
+test("charDisplayWidth classifies ASCII, CJK wide/fullwidth, and combining marks", () => {
+  assert.equal(charDisplayWidth("a"), 1);
+  assert.equal(charDisplayWidth(" "), 1);
+  assert.equal(charDisplayWidth("中"), 2);
+  assert.equal(charDisplayWidth("。"), 2);
+  assert.equal(charDisplayWidth("，"), 2);
+  assert.equal(charDisplayWidth("Ａ"), 2);
+  assert.equal(charDisplayWidth("\u0301"), 0);
+  assert.equal(charDisplayWidth("\x07"), 0);
+});
+
+test("MiniTerminalBuffer tracks CJK 2-column width and Vim incremental updates", () => {
+  const buf = new MiniTerminalBuffer(60, 12);
+  buf.feed("\x1b[?1049h\x1b[H# ThoughtFlow 容器默认配置模板。");
+  // "# ThoughtFlow " (14 cols) + "容"(2) + "器"(2) => next col is 19 (1-based)
+  // Overwrite starting at "容" (col 15) or after "容" (col 17)
+  assert.equal(buf.cursorCol, 14 + 9 * 2); // 32
+  buf.feed("\x1b[1;17HX器默认配置模板。");
+  assert.equal(buf.getPlainText(), "# ThoughtFlow 容X器默认配置模板。");
+
+  // Overwriting left or right half of a wide char cleans the orphaned half
+  const b2 = new MiniTerminalBuffer(40, 8);
+  b2.feed("中文测试");
+  b2.feed("\x1b[1;2HA"); // overwrite right half of "中" (col 1, 0-based)
+  assert.equal(b2.getPlainText(), " A文测试");
+  b2.feed("\x1b[1;3HB"); // overwrite left half of "文" (col 2, 0-based)
+  assert.equal(b2.getPlainText(), " AB 测试");
+
+  // Wide char at last column wraps cleanly to next line
+  const b3 = new MiniTerminalBuffer(20, 8);
+  b3.feed("1234567890123456789中");
+  assert.equal(b3.getPlainText(), "1234567890123456789\n中");
+
+  // Resize cutting through wide char cleans split cell
+  const b4 = new MiniTerminalBuffer(24, 8);
+  b4.feed("1234567890123456789中");
+  b4.resize(20, 8);
+  assert.equal(b4.getPlainText(), "1234567890123456789");
+});
+
+test("MiniTerminalBuffer supports scroll regions, IL/DL/RI, private CSI, DCS, and 256-color SGR", () => {
+  const buf = new MiniTerminalBuffer(40, 8);
+  buf.feed("\x1b[?1049h");
+  // Set scroll region rows 1..7 (leaving row 8 as status line)
+  buf.feed("\x1b[1;7r");
+  buf.feed("\x1b[8;1HSTATUS");
+  buf.feed("\x1b[1;1Hline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7");
+  // Scroll region up by 1 line (lineFeed at row 7)
+  buf.feed("\r\nline8");
+  const lines = buf.getPlainText().split("\n");
+  assert.equal(lines[0], "line2");
+  assert.equal(lines[6], "line8");
+  assert.equal(lines[7], "STATUS");
+
+  // Reverse Index at top of scroll region scrolls down without touching STATUS
+  buf.feed("\x1b[1;1H\x1bMline0");
+  const linesAfterRi = buf.getPlainText().split("\n");
+  assert.equal(linesAfterRi[0], "line0");
+  assert.equal(linesAfterRi[6], "line7");
+  assert.equal(linesAfterRi[7], "STATUS");
+
+  // Insert line (CSI L) and Delete line (CSI M)
+  buf.feed("\x1b[2;1H\x1b[1Linserted");
+  assert.equal(buf.getPlainText().split("\n")[1], "inserted");
+  assert.equal(buf.getPlainText().split("\n")[7], "STATUS");
+  buf.feed("\x1b[2;1H\x1b[1M");
+  assert.equal(buf.getPlainText().split("\n")[1], "line2");
+
+  // Private CSI (>4;2m), DCS (+q436f), and 256-color SGR (38;5;7m) must not leak text or set dim/inv
+  const b5 = new MiniTerminalBuffer(40, 8);
+  b5.feed("\x1b[>4;2m\x1bP+q436f\x1b\\\x1b[38;5;7m正常中文");
+  assert.equal(b5.getPlainText(), "正常中文");
+  const html = b5.renderHtml({ focused: false });
+  assert.ok(!html.includes("ansi-dim"));
+  assert.ok(!html.includes("ansi-inv"));
+  assert.ok(html.includes("ansi-fg-37"));
 });

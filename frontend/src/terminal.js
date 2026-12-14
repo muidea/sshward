@@ -11,6 +11,43 @@ function emptyCell() {
   return { ch: " ", style: "" };
 }
 
+export function charDisplayWidth(ch) {
+  const cp = String(ch || "").codePointAt(0);
+  if (cp === undefined) return 0;
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (
+    (cp >= 0x0300 && cp <= 0x036f)
+    || (cp >= 0x1ab0 && cp <= 0x1aff)
+    || (cp >= 0x1dc0 && cp <= 0x1dff)
+    || (cp >= 0x200b && cp <= 0x200d)
+    || (cp >= 0x20d0 && cp <= 0x20ff)
+    || (cp >= 0xfe00 && cp <= 0xfe0f)
+    || (cp >= 0xfe20 && cp <= 0xfe2f)
+    || cp === 0xfeff
+    || (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f)
+    || cp === 0x2329
+    || cp === 0x232a
+    || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+    || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0xf900 && cp <= 0xfaff)
+    || (cp >= 0xfe10 && cp <= 0xfe19)
+    || (cp >= 0xfe30 && cp <= 0xfe6f)
+    || (cp >= 0xff00 && cp <= 0xff60)
+    || (cp >= 0xffe0 && cp <= 0xffe6)
+    || (cp >= 0x1f300 && cp <= 0x1f64f)
+    || (cp >= 0x1f900 && cp <= 0x1f9ff)
+    || (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
 function makeEmptyRow(cols) {
   const row = new Array(cols);
   for (let i = 0; i < cols; i += 1) row[i] = emptyCell();
@@ -29,6 +66,8 @@ export class MiniTerminalBuffer {
     this.screen = this.#createScreen(this.rows, this.cols);
     this.cursorRow = 0;
     this.cursorCol = 0;
+    this.scrollTop = 0;
+    this.scrollBottom = this.rows - 1;
     this.altScreen = false;
     this.savedMain = null;
 
@@ -68,8 +107,11 @@ export class MiniTerminalBuffer {
     this.screen = this.#createScreen(this.rows, this.cols);
     this.cursorRow = 0;
     this.cursorCol = 0;
+    this.scrollTop = 0;
+    this.scrollBottom = this.rows - 1;
     this.parserState = "normal";
     this.csiBuf = "";
+    this.oscEsc = false;
     this.fullRenderNeeded = true;
     this.dirtyRows.clear();
     this.pendingScrollback = [];
@@ -88,10 +130,15 @@ export class MiniTerminalBuffer {
       for (let c = 0; c < copyCols; c += 1) {
         next[r][c] = { ...this.screen[r][c] };
       }
+      if (copyCols > 0 && next[r][copyCols - 1]?.wide) {
+        next[r][copyCols - 1] = emptyCell();
+      }
     }
     this.screen = next;
     this.cols = cols;
     this.rows = rows;
+    this.scrollTop = 0;
+    this.scrollBottom = rows - 1;
     this.cursorRow = Math.min(this.cursorRow, rows - 1);
     this.cursorCol = Math.min(this.cursorCol, cols - 1);
     this.fullRenderNeeded = true;
@@ -106,46 +153,128 @@ export class MiniTerminalBuffer {
     this.feed(`${prefix}${text}\x1b[0m\r\n`);
   }
 
-  #scrollUp() {
-    const top = this.screen.shift();
-    if (!this.altScreen && top) {
-      this.scrollback.push(top);
-      if (this.scrollback.length > this.maxScrollback) {
-        const removed = this.scrollback.length - this.maxScrollback;
-        this.scrollback.splice(0, removed);
-        if (!this.fullRenderNeeded) {
-          this.trimmedScrollbackCount += removed;
-        }
-      }
-      if (!this.fullRenderNeeded) {
-        this.pendingScrollback.push(this.#renderRowHtml(top));
-        if (this.pendingScrollback.length > this.maxScrollback) {
-          this.fullRenderNeeded = true;
-          this.pendingScrollback = [];
-          this.trimmedScrollbackCount = 0;
-        }
-      }
+  #clearOverwrittenWide(row, col) {
+    if (!row || col < 0 || col >= row.length) return;
+    const cell = row[col];
+    if (cell?.wideCont && col > 0) {
+      row[col - 1] = emptyCell();
+    } else if (cell?.wide && col + 1 < row.length) {
+      row[col + 1] = emptyCell();
     }
-    this.screen.push(makeEmptyRow(this.cols));
-    for (let r = 0; r < this.rows; r += 1) {
+  }
+
+  #scrollRegionUp(top = this.scrollTop, bottom = this.scrollBottom, count = 1) {
+    const t = Math.max(0, Math.min(this.rows - 1, top));
+    const b = Math.max(0, Math.min(this.rows - 1, bottom));
+    if (t >= b) return;
+    const n = Math.min(Math.max(1, count), b - t + 1);
+
+    if (t === 0 && b === this.rows - 1) {
+      for (let i = 0; i < n; i += 1) {
+        const topRow = this.screen.shift();
+        if (!this.altScreen && topRow) {
+          this.scrollback.push(topRow);
+          if (this.scrollback.length > this.maxScrollback) {
+            const removed = this.scrollback.length - this.maxScrollback;
+            this.scrollback.splice(0, removed);
+            if (!this.fullRenderNeeded) {
+              this.trimmedScrollbackCount += removed;
+            }
+          }
+          if (!this.fullRenderNeeded) {
+            this.pendingScrollback.push(this.#renderRowHtml(topRow));
+            if (this.pendingScrollback.length > this.maxScrollback) {
+              this.fullRenderNeeded = true;
+              this.pendingScrollback = [];
+              this.trimmedScrollbackCount = 0;
+            }
+          }
+        }
+        this.screen.push(makeEmptyRow(this.cols));
+      }
+      for (let r = 0; r < this.rows; r += 1) {
+        this.dirtyRows.add(r);
+      }
+      return;
+    }
+
+    this.screen.splice(t, n);
+    const blankRows = [];
+    for (let i = 0; i < n; i += 1) blankRows.push(makeEmptyRow(this.cols));
+    this.screen.splice(b - n + 1, 0, ...blankRows);
+    for (let r = t; r <= b; r += 1) {
+      this.dirtyRows.add(r);
+    }
+  }
+
+  #scrollRegionDown(top = this.scrollTop, bottom = this.scrollBottom, count = 1) {
+    const t = Math.max(0, Math.min(this.rows - 1, top));
+    const b = Math.max(0, Math.min(this.rows - 1, bottom));
+    if (t >= b) return;
+    const n = Math.min(Math.max(1, count), b - t + 1);
+
+    this.screen.splice(b - n + 1, n);
+    const blankRows = [];
+    for (let i = 0; i < n; i += 1) blankRows.push(makeEmptyRow(this.cols));
+    this.screen.splice(t, 0, ...blankRows);
+    for (let r = t; r <= b; r += 1) {
       this.dirtyRows.add(r);
     }
   }
 
   #lineFeed() {
-    if (this.cursorRow + 1 >= this.rows) {
-      this.#scrollUp();
-    } else {
+    if (this.cursorRow === this.scrollBottom) {
+      this.#scrollRegionUp(this.scrollTop, this.scrollBottom, 1);
+    } else if (this.cursorRow + 1 < this.rows) {
       this.cursorRow += 1;
     }
   }
 
   #putChar(ch) {
+    const w = charDisplayWidth(ch);
+    if (w === 0) {
+      const row = this.screen[this.cursorRow];
+      if (!row || this.cursorCol <= 0) return;
+      let targetCol = Math.min(this.cursorCol - 1, this.cols - 1);
+      if (row[targetCol]?.wideCont && targetCol > 0) {
+        targetCol -= 1;
+      }
+      if (row[targetCol] && !row[targetCol].wideCont) {
+        row[targetCol].ch += ch;
+        this.dirtyRows.add(this.cursorRow);
+      }
+      return;
+    }
+
+    if (w === 2) {
+      if (this.cursorCol >= this.cols - 1) {
+        if (this.cursorCol === this.cols - 1) {
+          const row = this.screen[this.cursorRow];
+          this.#clearOverwrittenWide(row, this.cursorCol);
+          row[this.cursorCol] = emptyCell();
+          this.dirtyRows.add(this.cursorRow);
+        }
+        this.cursorCol = 0;
+        this.#lineFeed();
+      }
+      const row = this.screen[this.cursorRow];
+      const style = this.#styleClass();
+      this.#clearOverwrittenWide(row, this.cursorCol);
+      this.#clearOverwrittenWide(row, this.cursorCol + 1);
+      row[this.cursorCol] = { ch, style, wide: true };
+      row[this.cursorCol + 1] = { ch: "", style, wideCont: true };
+      this.dirtyRows.add(this.cursorRow);
+      this.cursorCol += 2;
+      return;
+    }
+
     if (this.cursorCol >= this.cols) {
       this.cursorCol = 0;
       this.#lineFeed();
     }
-    this.screen[this.cursorRow][this.cursorCol] = {
+    const row = this.screen[this.cursorRow];
+    this.#clearOverwrittenWide(row, this.cursorCol);
+    row[this.cursorCol] = {
       ch,
       style: this.#styleClass(),
     };
@@ -164,6 +293,8 @@ export class MiniTerminalBuffer {
     this.screen = this.#createScreen(this.rows, this.cols);
     this.cursorRow = 0;
     this.cursorCol = 0;
+    this.scrollTop = 0;
+    this.scrollBottom = this.rows - 1;
     this.fullRenderNeeded = true;
     this.dirtyRows.clear();
     this.pendingScrollback = [];
@@ -173,6 +304,8 @@ export class MiniTerminalBuffer {
   #leaveAltScreen() {
     if (!this.altScreen) return;
     this.altScreen = false;
+    this.scrollTop = 0;
+    this.scrollBottom = this.rows - 1;
     if (this.savedMain) {
       this.screen = this.savedMain.screen;
       this.cursorRow = Math.min(this.savedMain.cursorRow, this.rows - 1);
@@ -192,7 +325,8 @@ export class MiniTerminalBuffer {
 
   #applySgr(raw) {
     const codes = raw === "" ? [0] : raw.split(";").map((x) => (x === "" ? 0 : Number(x)));
-    for (const code of codes) {
+    for (let i = 0; i < codes.length; i += 1) {
+      const code = codes[i];
       if (Number.isNaN(code)) continue;
       if (code === 0) {
         this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
@@ -215,19 +349,37 @@ export class MiniTerminalBuffer {
         this.sgr.fg = String(code);
       } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
         this.sgr.bg = String(code);
+      } else if (code === 38 || code === 48) {
+        const mode = codes[i + 1];
+        if (mode === 5) {
+          const colorIdx = codes[i + 2];
+          if (colorIdx >= 0 && colorIdx <= 7) {
+            const base = code === 38 ? 30 : 40;
+            if (code === 38) this.sgr.fg = String(base + colorIdx);
+            else this.sgr.bg = String(base + colorIdx);
+          } else if (colorIdx >= 8 && colorIdx <= 15) {
+            const base = code === 38 ? 90 : 100;
+            if (code === 38) this.sgr.fg = String(base + (colorIdx - 8));
+            else this.sgr.bg = String(base + (colorIdx - 8));
+          }
+          i += 2;
+        } else if (mode === 2) {
+          i += 4;
+        }
       }
     }
   }
 
   #execCsi(cmd, body) {
-    const isPrivate = body.startsWith("?");
+    const prefix = body[0];
+    const isPrivate = prefix === "?" || prefix === ">" || prefix === "<" || prefix === "=";
     const cleanBody = isPrivate ? body.slice(1) : body;
     const nums = cleanBody === "" ? [] : cleanBody.split(";").map((x) => (x === "" ? 0 : Number(x)));
     const p1 = nums[0] || 0;
     const p2 = nums[1] || 0;
 
     if (isPrivate) {
-      if (cmd === "h" || cmd === "l") {
+      if (prefix === "?" && (cmd === "h" || cmd === "l")) {
         const codes = cleanBody.split(";");
         if (codes.includes("1049") || codes.includes("1047") || codes.includes("47")) {
           if (cmd === "h") this.#enterAltScreen();
@@ -256,17 +408,55 @@ export class MiniTerminalBuffer {
       case "G":
         this.cursorCol = Math.max(0, Math.min(this.cols - 1, (p1 || 1) - 1));
         break;
+      case "d":
+        this.cursorRow = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
+        break;
       case "H":
       case "f":
         this.cursorRow = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
         this.cursorCol = Math.max(0, Math.min(this.cols - 1, (p2 || 1) - 1));
         break;
+      case "r": {
+        const top = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
+        const bottom = Math.max(0, Math.min(this.rows - 1, (p2 || this.rows) - 1));
+        if (top < bottom) {
+          this.scrollTop = top;
+          this.scrollBottom = bottom;
+        } else {
+          this.scrollTop = 0;
+          this.scrollBottom = this.rows - 1;
+        }
+        this.cursorRow = 0;
+        this.cursorCol = 0;
+        break;
+      }
+      case "L":
+        if (this.cursorRow >= this.scrollTop && this.cursorRow <= this.scrollBottom) {
+          this.#scrollRegionDown(this.cursorRow, this.scrollBottom, p1 || 1);
+        }
+        break;
+      case "M":
+        if (this.cursorRow >= this.scrollTop && this.cursorRow <= this.scrollBottom) {
+          this.#scrollRegionUp(this.cursorRow, this.scrollBottom, p1 || 1);
+        }
+        break;
+      case "S":
+        this.#scrollRegionUp(this.scrollTop, this.scrollBottom, p1 || 1);
+        break;
+      case "T":
+        this.#scrollRegionDown(this.scrollTop, this.scrollBottom, p1 || 1);
+        break;
       case "K": {
         const row = this.screen[this.cursorRow];
         if (p1 === 0) {
-          for (let c = this.cursorCol; c < this.cols; c += 1) row[c] = emptyCell();
+          if (this.cursorCol < this.cols) {
+            this.#clearOverwrittenWide(row, this.cursorCol);
+            for (let c = this.cursorCol; c < this.cols; c += 1) row[c] = emptyCell();
+          }
         } else if (p1 === 1) {
-          for (let c = 0; c <= Math.min(this.cursorCol, this.cols - 1); c += 1) row[c] = emptyCell();
+          const end = Math.min(this.cursorCol, this.cols - 1);
+          this.#clearOverwrittenWide(row, end);
+          for (let c = 0; c <= end; c += 1) row[c] = emptyCell();
         } else if (p1 === 2) {
           this.screen[this.cursorRow] = makeEmptyRow(this.cols);
         }
@@ -275,12 +465,17 @@ export class MiniTerminalBuffer {
       }
       case "J": {
         if (p1 === 0) {
-          for (let c = this.cursorCol; c < this.cols; c += 1) this.screen[this.cursorRow][c] = emptyCell();
+          if (this.cursorCol < this.cols) {
+            this.#clearOverwrittenWide(this.screen[this.cursorRow], this.cursorCol);
+            for (let c = this.cursorCol; c < this.cols; c += 1) this.screen[this.cursorRow][c] = emptyCell();
+          }
           for (let r = this.cursorRow + 1; r < this.rows; r += 1) this.screen[r] = makeEmptyRow(this.cols);
           for (let r = this.cursorRow; r < this.rows; r += 1) this.dirtyRows.add(r);
         } else if (p1 === 1) {
+          const end = Math.min(this.cursorCol, this.cols - 1);
           for (let r = 0; r < this.cursorRow; r += 1) this.screen[r] = makeEmptyRow(this.cols);
-          for (let c = 0; c <= Math.min(this.cursorCol, this.cols - 1); c += 1) this.screen[this.cursorRow][c] = emptyCell();
+          this.#clearOverwrittenWide(this.screen[this.cursorRow], end);
+          for (let c = 0; c <= end; c += 1) this.screen[this.cursorRow][c] = emptyCell();
           for (let r = 0; r <= this.cursorRow; r += 1) this.dirtyRows.add(r);
         } else if (p1 === 2 || p1 === 3) {
           if (p1 === 3) {
@@ -294,19 +489,46 @@ export class MiniTerminalBuffer {
         }
         break;
       }
-      case "P": {
-        const n = Math.max(1, p1);
+      case "X": {
         const row = this.screen[this.cursorRow];
-        row.splice(this.cursorCol, n);
+        const col = Math.min(this.cursorCol, this.cols - 1);
+        const end = Math.min(this.cols, col + Math.max(1, p1));
+        this.#clearOverwrittenWide(row, col);
+        this.#clearOverwrittenWide(row, end - 1);
+        for (let c = col; c < end; c += 1) row[c] = emptyCell();
+        this.dirtyRows.add(this.cursorRow);
+        break;
+      }
+      case "P": {
+        const row = this.screen[this.cursorRow];
+        const col = Math.min(this.cursorCol, this.cols - 1);
+        const n = Math.min(Math.max(1, p1), this.cols - col);
+        if (row[col]?.wideCont && col > 0) {
+          row[col - 1] = emptyCell();
+          row[col] = emptyCell();
+        }
+        const delEnd = col + n - 1;
+        if (delEnd < this.cols && row[delEnd]?.wide && delEnd + 1 < this.cols) {
+          row[delEnd + 1] = emptyCell();
+        }
+        row.splice(col, n);
         while (row.length < this.cols) row.push(emptyCell());
         this.dirtyRows.add(this.cursorRow);
         break;
       }
       case "@": {
-        const n = Math.max(1, p1);
         const row = this.screen[this.cursorRow];
-        for (let i = 0; i < n; i += 1) row.splice(this.cursorCol, 0, emptyCell());
+        const col = Math.min(this.cursorCol, this.cols - 1);
+        const n = Math.min(Math.max(1, p1), this.cols - col);
+        if (row[col]?.wideCont && col > 0) {
+          row[col - 1] = emptyCell();
+          row[col] = emptyCell();
+        }
+        for (let i = 0; i < n; i += 1) row.splice(col, 0, emptyCell());
         row.length = this.cols;
+        if (row[this.cols - 1]?.wide) {
+          row[this.cols - 1] = emptyCell();
+        }
         this.dirtyRows.add(this.cursorRow);
         break;
       }
@@ -318,7 +540,7 @@ export class MiniTerminalBuffer {
   feed(text) {
     for (const ch of text) {
       const code = ch.codePointAt(0);
-      if (this.parserState === "osc") {
+      if (this.parserState === "osc" || this.parserState === "dcs") {
         if (this.oscEsc) {
           this.oscEsc = false;
           if (ch === "\\") {
@@ -346,11 +568,18 @@ export class MiniTerminalBuffer {
         } else if (ch === "]") {
           this.parserState = "osc";
           this.oscEsc = false;
+        } else if (ch === "P" || ch === "_" || ch === "^" || ch === "X") {
+          this.parserState = "dcs";
+          this.oscEsc = false;
         } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
           this.parserState = "esc_charset";
         } else {
           if (ch === "M") {
-            this.cursorRow = Math.max(0, this.cursorRow - 1);
+            if (this.cursorRow === this.scrollTop) {
+              this.#scrollRegionDown(this.scrollTop, this.scrollBottom, 1);
+            } else if (this.cursorRow > 0) {
+              this.cursorRow -= 1;
+            }
           }
           this.parserState = "normal";
         }
@@ -383,8 +612,8 @@ export class MiniTerminalBuffer {
       } else if (ch === "\t") {
         const nextStop = Math.min(this.cols - 1, (Math.floor(this.cursorCol / 8) + 1) * 8);
         while (this.cursorCol < nextStop) this.#putChar(" ");
-      } else if (code < 0x20 || code === 0x7f) {
-        // Ignore control chars like BEL
+      } else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+        // Ignore C0/C1 control chars like BEL
       } else {
         this.#putChar(ch);
       }
@@ -393,7 +622,10 @@ export class MiniTerminalBuffer {
 
   #rowText(row) {
     let s = "";
-    for (let c = 0; c < row.length; c += 1) s += row[c].ch;
+    for (let c = 0; c < row.length; c += 1) {
+      if (row[c].wideCont) continue;
+      s += row[c].ch;
+    }
     return s.replace(/\s+$/, "");
   }
 
@@ -415,8 +647,12 @@ export class MiniTerminalBuffer {
   }
 
   #renderRowHtml(row, cursorCol = -1, focused = false, ghostSuffix = "") {
+    if (cursorCol > 0 && cursorCol < row.length && row[cursorCol]?.wideCont) {
+      cursorCol -= 1;
+    }
     let lastVisible = cursorCol;
     for (let c = row.length - 1; c >= 0; c -= 1) {
+      if (row[c].wideCont) continue;
       if (row[c].ch !== " " || row[c].style) {
         if (c > lastVisible) lastVisible = c;
         break;
@@ -447,6 +683,7 @@ export class MiniTerminalBuffer {
     const limit = Math.max(lastVisible, cursorCol);
     for (let c = 0; c <= limit; c += 1) {
       const cell = c < row.length ? row[c] : emptyCell();
+      if (cell.wideCont) continue;
       if (c === cursorCol) {
         flushSpan();
         const cls = focused ? "term-cursor focused" : "term-cursor";
@@ -475,7 +712,10 @@ export class MiniTerminalBuffer {
     const row = this.screen[this.cursorRow];
     const end = Math.max(0, Math.min(this.cursorCol, row.length));
     let s = "";
-    for (let c = 0; c < end; c += 1) s += row[c].ch;
+    for (let c = 0; c < end; c += 1) {
+      if (row[c].wideCont) continue;
+      s += row[c].ch;
+    }
     return s;
   }
 

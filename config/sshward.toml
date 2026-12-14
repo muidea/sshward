@@ -18,6 +18,8 @@ bastion_pool_max_idle_sec = 300
 max_hops = 5
 max_conns_per_node = 4
 max_channels_per_conn = 8
+# 交互终端打开 PTY 时注入的 UTF-8 LANG 环境变量（设为空字符串可禁用，CentOS 7 / macOS 等老旧主机可改为 "en_US.UTF-8"）
+terminal_lang = "C.UTF-8"
 
 [audit]
 enabled = true

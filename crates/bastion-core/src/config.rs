@@ -56,6 +56,8 @@ pub struct RouterConfig {
     pub max_conns_per_node: usize,
     #[serde(default = "default_max_channels_per_conn")]
     pub max_channels_per_conn: usize,
+    #[serde(default = "default_terminal_lang")]
+    pub terminal_lang: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +164,11 @@ impl BastionConfig {
                 "router pool limits must be positive".into(),
             ));
         }
+        if self.router.terminal_lang.chars().any(|c| c.is_control()) {
+            return Err(BastionError::Config(
+                "router.terminal_lang must not contain control characters".into(),
+            ));
+        }
         if self.audit.channel_capacity == 0 {
             return Err(BastionError::Config(
                 "audit.channel_capacity must be positive".into(),
@@ -222,6 +229,9 @@ fn default_max_conns_per_node() -> usize {
 fn default_max_channels_per_conn() -> usize {
     8
 }
+fn default_terminal_lang() -> String {
+    "C.UTF-8".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -248,4 +258,51 @@ fn default_api_base_url() -> String {
 }
 fn default_update_timeout_sec() -> u64 {
     120
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_toml_with_router(router_extra: &str) -> String {
+        format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:8080"
+jwt_secret_env = "SSHWARD_JWT_SECRET"
+master_key_env = "SSHWARD_VAULT_MASTER_KEY"
+
+[storage]
+sqlite_path = ":memory:"
+
+[router]
+{router_extra}
+
+[audit]
+storage_dir = "./recordings"
+
+[sftp]
+"#
+        )
+    }
+
+    #[test]
+    fn router_terminal_lang_defaults_and_validates() {
+        let default_cfg = BastionConfig::parse_str(&minimal_toml_with_router("")).unwrap();
+        assert_eq!(default_cfg.router.terminal_lang, "C.UTF-8");
+
+        let custom_cfg = BastionConfig::parse_str(&minimal_toml_with_router(
+            r#"terminal_lang = "en_US.UTF-8""#,
+        ))
+        .unwrap();
+        assert_eq!(custom_cfg.router.terminal_lang, "en_US.UTF-8");
+
+        let disabled_cfg =
+            BastionConfig::parse_str(&minimal_toml_with_router(r#"terminal_lang = """#)).unwrap();
+        assert_eq!(disabled_cfg.router.terminal_lang, "");
+
+        let bad_cfg =
+            BastionConfig::parse_str(&minimal_toml_with_router(r#"terminal_lang = "C.UTF-8\n""#));
+        assert!(bad_cfg.is_err());
+    }
 }

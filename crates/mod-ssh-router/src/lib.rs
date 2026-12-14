@@ -15,7 +15,7 @@ use russh::client::{
     AuthResult, Config as SshClientConfig, Handle, Handler, KeyboardInteractiveAuthResponse, Msg,
 };
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
-use russh::{Channel, MethodKind};
+use russh::{Channel, MethodKind, Pty};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -963,15 +963,24 @@ impl SshRouterService for SshRouterInner {
         cols: u32,
         rows: u32,
     ) -> BastionResult<(Channel<Msg>, Box<dyn std::any::Any + Send + Sync>)> {
+        let terminal_lang = {
+            let lease = self.config.acquire()?;
+            lease.0.config().router.terminal_lang.trim().to_string()
+        };
         let (target_handle, guard) = self.dial_target(asset_id).await?;
         let channel = target_handle
             .channel_open_session()
             .await
             .map_err(|e| BastionError::Ssh(format!("open session channel failed: {e}")))?;
         channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[(Pty::IUTF8, 1)])
             .await
             .map_err(|e| BastionError::Ssh(format!("request_pty failed: {e}")))?;
+        if !terminal_lang.is_empty()
+            && let Err(e) = channel.set_env(false, "LANG", &terminal_lang).await
+        {
+            tracing::debug!(error = %e, lang = %terminal_lang, "failed to send LANG env request");
+        }
         channel
             .request_shell(true)
             .await

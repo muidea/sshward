@@ -572,6 +572,8 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
 struct MockSshServer {
     received_inputs: Arc<Mutex<Vec<u8>>>,
     resizes: Arc<Mutex<Vec<(u32, u32)>>>,
+    pty_modes: Arc<Mutex<Vec<(Pty, u32)>>>,
+    env_requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Server for MockSshServer {
@@ -611,10 +613,25 @@ impl SshServerHandler for MockSshServer {
         _row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.pty_modes.lock().unwrap().extend(modes.iter().copied());
         session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        _channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.env_requests
+            .lock()
+            .unwrap()
+            .push((variable_name.to_string(), variable_value.to_string()));
         Ok(())
     }
 
@@ -659,12 +676,16 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     // 1. 启动进程内 Mock SSHD
     let ssh_inputs = Arc::new(Mutex::new(Vec::<u8>::new()));
     let ssh_resizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let ssh_pty_modes = Arc::new(Mutex::new(Vec::<(Pty, u32)>::new()));
+    let ssh_env_requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh_listener.local_addr().unwrap();
 
     let mut mock_srv = MockSshServer {
         received_inputs: ssh_inputs.clone(),
         resizes: ssh_resizes.clone(),
+        pty_modes: ssh_pty_modes.clone(),
+        env_requests: ssh_env_requests.clone(),
     };
     let ssh_cfg = Arc::new(russh::server::Config {
         auth_rejection_time: Duration::from_millis(10),
@@ -871,9 +892,26 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     }
     assert!(!session_id.is_empty(), "must receive connected session_id");
 
-    // 5. 发送正常命令 + Resize 控制帧 + 触发高危拦截的命令
+    // 验证开启终端通道时注入了 Pty::IUTF8 与默认 LANG=C.UTF-8 环境变量
+    assert!(
+        ssh_pty_modes.lock().unwrap().contains(&(Pty::IUTF8, 1)),
+        "pty request must include IUTF8 mode"
+    );
+    assert!(
+        ssh_env_requests
+            .lock()
+            .unwrap()
+            .contains(&("LANG".to_string(), "C.UTF-8".to_string())),
+        "ssh terminal session must request LANG=C.UTF-8"
+    );
+
+    // 5. 发送正常命令（含 UTF-8 中文）+ Resize 控制帧 + 触发高危拦截的命令
     ws_tx
         .send(WsMsg::Binary(b"echo hello\r".to_vec().into()))
+        .await
+        .unwrap();
+    ws_tx
+        .send(WsMsg::Binary("echo 中文测试\r".as_bytes().to_vec().into()))
         .await
         .unwrap();
     ws_tx
@@ -896,7 +934,10 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
         {
             observed_output.extend_from_slice(&b);
             let s = String::from_utf8_lossy(&observed_output);
-            if s.contains("echo hello") && s.contains("[SSHWARD BLOCKED]") {
+            if s.contains("echo hello")
+                && s.contains("echo 中文测试")
+                && s.contains("[SSHWARD BLOCKED]")
+            {
                 break;
             }
         }
@@ -907,13 +948,18 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
         "normal command should echo from mock sshd: {output_str}"
     );
     assert!(
+        output_str.contains("echo 中文测试"),
+        "UTF-8 Chinese command should echo cleanly from mock sshd: {output_str}"
+    );
+    assert!(
         output_str.contains("[SSHWARD BLOCKED]"),
         "dangerous command must be blocked: {output_str}"
     );
 
-    // 确认 Mock SSHD 收到了 echo hello，但未收到完整的 "rm -rf /\r" 回车执行
+    // 确认 Mock SSHD 收到了 echo hello 与中文命令，但未收到完整的 "rm -rf /\r" 回车执行
     let ssh_raw = String::from_utf8_lossy(&ssh_inputs.lock().unwrap()).into_owned();
     assert!(ssh_raw.contains("echo hello\r"));
+    assert!(ssh_raw.contains("echo 中文测试\r"));
     assert!(!ssh_raw.contains("rm -rf /\r"));
 
     // 5b. 创建普通用户 bob，验证其调用 /api/v1/sessions/active 不可窥探管理员的活跃会话
@@ -1029,6 +1075,7 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     assert!(cast_text.contains("\"version\":2"));
     assert!(cast_text.contains("\"140x42\""));
     assert!(cast_text.contains("echo hello"));
+    assert!(cast_text.contains("echo 中文测试"));
 
     let events: Vec<AuditEventRecord> = client
         .get(format!("{base}/api/v1/audits/events"))
@@ -1172,6 +1219,8 @@ async fn create_and_update_asset_with_inline_credentials() {
     let mut mock_srv = MockSshServer {
         received_inputs: ssh_inputs,
         resizes: ssh_resizes,
+        pty_modes: Arc::new(Mutex::new(Vec::new())),
+        env_requests: Arc::new(Mutex::new(Vec::new())),
     };
     let ssh_cfg = Arc::new(russh::server::Config {
         auth_rejection_time: Duration::from_millis(10),

@@ -100,6 +100,7 @@ RUST_LOG=info
 | `max_hops` | usize | `5` | `5` | 多级 ProxyJump 允许的最大跳数（必须 `>= 1`） |
 | `max_conns_per_node` | usize | `4` | `4` | 同一资产/跳板节点与凭证组合允许缓存的 SSH 连接上限（必须 `>= 1`） |
 | `max_channels_per_conn` | usize | `8` | `8` | 单条复用 SSH 连接允许并发打开的最大 Channel 数（必须 `>= 1`） |
+| `terminal_lang` | String | `"C.UTF-8"` | `"C.UTF-8"` | 打开交互式 PTY 时通过 SSH `env` 请求发送的 `LANG` 环境变量（同时启用 PTY `IUTF8` 模式），避免远端缺少 UTF-8 locale 导致 `vim` 等工具中文乱码；设为空字符串 `""` 可禁用注入，CentOS 7 / macOS 等不含 `C.UTF-8` 的主机可改为 `"en_US.UTF-8"`（需远端 `sshd_config` 允许 `AcceptEnv LANG`） |
 
 ### 4.4 `[audit]` 终端会话审计录像
 
