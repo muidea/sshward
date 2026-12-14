@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS assets (
     proxy_chain_json    TEXT NOT NULL DEFAULT '[]',
     host_fingerprint    TEXT,
     tags_json           TEXT NOT NULL DEFAULT '[]',
+    terminal_lang       TEXT,
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL
 );

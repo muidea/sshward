@@ -121,6 +121,9 @@ impl Lifecycle for SqliteStoreInitiator {
             .map_err(|e| {
                 FrameworkError::InvalidConfig(format!("sqlite schema migration failed: {e}"))
             })?;
+        ensure_schema_upgrades(&pool).await.map_err(|e| {
+            FrameworkError::InvalidConfig(format!("sqlite schema upgrade failed: {e}"))
+        })?;
 
         // 启动恢复：将异常退出遗留的 active 会话标记为 aborted
         let now = Utc::now().timestamp();
@@ -191,6 +194,20 @@ impl Initiator for SqliteStoreInitiator {
     }
 }
 
+async fn ensure_schema_upgrades(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let has_terminal_lang: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('assets') WHERE name = 'terminal_lang'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_terminal_lang == 0 {
+        sqlx::query("ALTER TABLE assets ADD COLUMN terminal_lang TEXT")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +263,51 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "aborted");
+    }
+
+    #[tokio::test]
+    async fn legacy_assets_table_upgrades_idempotently_with_terminal_lang() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(
+            "CREATE TABLE assets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                credential_id TEXT NOT NULL,
+                proxy_chain_json TEXT NOT NULL DEFAULT '[]',
+                host_fingerprint TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(INIT_SCHEMA_SQL).execute(&pool).await.unwrap();
+        ensure_schema_upgrades(&pool).await.unwrap();
+        ensure_schema_upgrades(&pool).await.unwrap();
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('assets') WHERE name = 'terminal_lang'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 }

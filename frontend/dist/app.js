@@ -2081,6 +2081,11 @@ function setAssetCredMode(mode) {
   $("asset-cred-inline-panel").classList.toggle("hidden", next !== "inline");
 }
 
+function syncAssetTerminalLangUi() {
+  const isCustom = $("asset-terminal-lang-mode").value === "custom";
+  $("asset-terminal-lang").classList.toggle("hidden", !isCustom);
+}
+
 function openAssetDrawer(assetId = null) {
   const asset = assetId ? getAsset(assetId) : null;
   $("drawer-asset-title").textContent = asset ? `编辑资产 — ${asset.name}` : "新建 SSH 资产";
@@ -2089,6 +2094,17 @@ function openAssetDrawer(assetId = null) {
   $("asset-host").value = asset?.host || "";
   $("asset-port").value = String(asset?.port || 22);
   $("asset-tags").value = asset ? (asset.tags || []).join(",") : "";
+  if (asset?.terminal_lang === null || asset?.terminal_lang === undefined) {
+    $("asset-terminal-lang-mode").value = "inherit";
+    $("asset-terminal-lang").value = "";
+  } else if (asset.terminal_lang === "") {
+    $("asset-terminal-lang-mode").value = "disable";
+    $("asset-terminal-lang").value = "";
+  } else {
+    $("asset-terminal-lang-mode").value = "custom";
+    $("asset-terminal-lang").value = asset.terminal_lang;
+  }
+  syncAssetTerminalLangUi();
   $("asset-cred-select").innerHTML = state.credentials.length
     ? state.credentials.map((c) =>
         `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.username)} · ${escapeHtml(c.auth_type)} · v${c.version})</option>`
@@ -3483,6 +3499,7 @@ function bindEvents() {
     btn.onclick = () => setAssetCredMode(btn.dataset.assetCredMode);
   });
   $("asset-cred-kind").onchange = syncAssetInlineCredTypeUi;
+  $("asset-terminal-lang-mode").onchange = syncAssetTerminalLangUi;
   $("btn-add-hop").onclick = () => {
     const hopId = $("asset-add-hop-select").value;
     if (!hopId) return;
@@ -3506,12 +3523,26 @@ function bindEvents() {
       return;
     }
 
+    const langMode = $("asset-terminal-lang-mode").value;
+    let terminal_lang = null;
+    if (langMode === "disable") {
+      terminal_lang = "";
+    } else if (langMode === "custom") {
+      const customLang = $("asset-terminal-lang").value.trim();
+      if (!customLang || !/^[A-Za-z0-9._@-]+$/.test(customLang)) {
+        showToast("请填写有效的终端 Locale（仅允许字母、数字及 ._@-）", "danger");
+        return;
+      }
+      terminal_lang = customLang;
+    }
+
     const payload = {
       name,
       host,
       port,
       proxy_chain: state.editingHops,
       tags,
+      terminal_lang,
     };
 
     if (state.assetCredMode === "inline") {

@@ -11,9 +11,12 @@ function emptyCell() {
   return { ch: " ", style: "" };
 }
 
+const COMBINING_MARK_RE = /\p{Mn}|\p{Me}/u;
+
 export function charDisplayWidth(ch) {
   const cp = String(ch || "").codePointAt(0);
   if (cp === undefined) return 0;
+  if (cp >= 0x20 && cp < 0x7f) return 1;
   if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
   if (
     (cp >= 0x0300 && cp <= 0x036f)
@@ -25,22 +28,74 @@ export function charDisplayWidth(ch) {
     || (cp >= 0xfe20 && cp <= 0xfe2f)
     || cp === 0xfeff
     || (cp >= 0xe0100 && cp <= 0xe01ef)
+    || COMBINING_MARK_RE.test(String.fromCodePoint(cp))
   ) {
     return 0;
   }
   if (
     (cp >= 0x1100 && cp <= 0x115f)
+    || cp === 0x231a
+    || cp === 0x231b
     || cp === 0x2329
     || cp === 0x232a
+    || (cp >= 0x23e9 && cp <= 0x23ec)
+    || cp === 0x23f0
+    || cp === 0x23f3
+    || cp === 0x25fd
+    || cp === 0x25fe
+    || cp === 0x2614
+    || cp === 0x2615
+    || (cp >= 0x2648 && cp <= 0x2653)
+    || cp === 0x267f
+    || cp === 0x2693
+    || cp === 0x26a1
+    || cp === 0x26aa
+    || cp === 0x26ab
+    || cp === 0x26bd
+    || cp === 0x26be
+    || cp === 0x26c4
+    || cp === 0x26c5
+    || cp === 0x26ce
+    || cp === 0x26d4
+    || cp === 0x26ea
+    || cp === 0x26f2
+    || cp === 0x26f3
+    || cp === 0x26f5
+    || cp === 0x26fa
+    || cp === 0x26fd
+    || cp === 0x2705
+    || cp === 0x270a
+    || cp === 0x270b
+    || cp === 0x2728
+    || cp === 0x274c
+    || cp === 0x274e
+    || (cp >= 0x2753 && cp <= 0x2755)
+    || cp === 0x2757
+    || (cp >= 0x2795 && cp <= 0x2797)
+    || cp === 0x27b0
+    || cp === 0x27bf
+    || cp === 0x2b1b
+    || cp === 0x2b1c
+    || cp === 0x2b50
+    || cp === 0x2b55
     || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+    || (cp >= 0xa960 && cp <= 0xa97c)
     || (cp >= 0xac00 && cp <= 0xd7a3)
     || (cp >= 0xf900 && cp <= 0xfaff)
     || (cp >= 0xfe10 && cp <= 0xfe19)
     || (cp >= 0xfe30 && cp <= 0xfe6f)
     || (cp >= 0xff00 && cp <= 0xff60)
     || (cp >= 0xffe0 && cp <= 0xffe6)
+    || cp === 0x1f004
+    || cp === 0x1f0cf
+    || cp === 0x1f18e
+    || (cp >= 0x1f191 && cp <= 0x1f19a)
+    || (cp >= 0x1f200 && cp <= 0x1f265)
     || (cp >= 0x1f300 && cp <= 0x1f64f)
+    || (cp >= 0x1f680 && cp <= 0x1f6ff)
+    || (cp >= 0x1f7e0 && cp <= 0x1f7f0)
     || (cp >= 0x1f900 && cp <= 0x1f9ff)
+    || (cp >= 0x1fa70 && cp <= 0x1faff)
     || (cp >= 0x20000 && cp <= 0x3fffd)
   ) {
     return 2;
@@ -74,7 +129,6 @@ export class MiniTerminalBuffer {
     this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
     this.parserState = "normal";
     this.csiBuf = "";
-    this.oscEsc = false;
 
     this.fullRenderNeeded = true;
     this.dirtyRows = new Set();
@@ -111,11 +165,26 @@ export class MiniTerminalBuffer {
     this.scrollBottom = this.rows - 1;
     this.parserState = "normal";
     this.csiBuf = "";
-    this.oscEsc = false;
     this.fullRenderNeeded = true;
     this.dirtyRows.clear();
     this.pendingScrollback = [];
     this.trimmedScrollbackCount = 0;
+  }
+
+  #resizeScreen(screen, newCols, newRows) {
+    const next = this.#createScreen(newRows, newCols);
+    const copyRows = Math.min(newRows, screen.length);
+    for (let r = 0; r < copyRows; r += 1) {
+      const srcRow = screen[r];
+      const copyCols = Math.min(newCols, srcRow.length);
+      for (let c = 0; c < copyCols; c += 1) {
+        next[r][c] = { ...srcRow[c] };
+      }
+      if (copyCols > 0 && next[r][copyCols - 1]?.wide) {
+        next[r][copyCols - 1] = emptyCell();
+      }
+    }
+    return next;
   }
 
   resize(newCols, newRows) {
@@ -123,18 +192,7 @@ export class MiniTerminalBuffer {
     const rows = Math.max(8, Math.floor(newRows));
     if (cols === this.cols && rows === this.rows) return false;
 
-    const next = this.#createScreen(rows, cols);
-    const copyRows = Math.min(rows, this.rows);
-    const copyCols = Math.min(cols, this.cols);
-    for (let r = 0; r < copyRows; r += 1) {
-      for (let c = 0; c < copyCols; c += 1) {
-        next[r][c] = { ...this.screen[r][c] };
-      }
-      if (copyCols > 0 && next[r][copyCols - 1]?.wide) {
-        next[r][copyCols - 1] = emptyCell();
-      }
-    }
-    this.screen = next;
+    this.screen = this.#resizeScreen(this.screen, cols, rows);
     this.cols = cols;
     this.rows = rows;
     this.scrollTop = 0;
@@ -163,13 +221,18 @@ export class MiniTerminalBuffer {
     }
   }
 
-  #scrollRegionUp(top = this.scrollTop, bottom = this.scrollBottom, count = 1) {
+  #scrollRegionUp(
+    top = this.scrollTop,
+    bottom = this.scrollBottom,
+    count = 1,
+    { recordScrollback = false } = {},
+  ) {
     const t = Math.max(0, Math.min(this.rows - 1, top));
     const b = Math.max(0, Math.min(this.rows - 1, bottom));
-    if (t >= b) return;
+    if (t > b) return;
     const n = Math.min(Math.max(1, count), b - t + 1);
 
-    if (t === 0 && b === this.rows - 1) {
+    if (recordScrollback && t === 0 && b === this.rows - 1) {
       for (let i = 0; i < n; i += 1) {
         const topRow = this.screen.shift();
         if (!this.altScreen && topRow) {
@@ -210,7 +273,7 @@ export class MiniTerminalBuffer {
   #scrollRegionDown(top = this.scrollTop, bottom = this.scrollBottom, count = 1) {
     const t = Math.max(0, Math.min(this.rows - 1, top));
     const b = Math.max(0, Math.min(this.rows - 1, bottom));
-    if (t >= b) return;
+    if (t > b) return;
     const n = Math.min(Math.max(1, count), b - t + 1);
 
     this.screen.splice(b - n + 1, n);
@@ -224,7 +287,7 @@ export class MiniTerminalBuffer {
 
   #lineFeed() {
     if (this.cursorRow === this.scrollBottom) {
-      this.#scrollRegionUp(this.scrollTop, this.scrollBottom, 1);
+      this.#scrollRegionUp(this.scrollTop, this.scrollBottom, 1, { recordScrollback: true });
     } else if (this.cursorRow + 1 < this.rows) {
       this.cursorRow += 1;
     }
@@ -307,11 +370,14 @@ export class MiniTerminalBuffer {
     this.scrollTop = 0;
     this.scrollBottom = this.rows - 1;
     if (this.savedMain) {
-      this.screen = this.savedMain.screen;
-      this.cursorRow = Math.min(this.savedMain.cursorRow, this.rows - 1);
-      this.cursorCol = Math.min(this.savedMain.cursorCol, this.cols - 1);
+      const saved = this.savedMain;
+      const savedCols = saved.screen[0]?.length ?? 0;
+      this.screen = (saved.screen.length !== this.rows || savedCols !== this.cols)
+        ? this.#resizeScreen(saved.screen, this.cols, this.rows)
+        : saved.screen;
+      this.cursorRow = Math.min(saved.cursorRow, this.rows - 1);
+      this.cursorCol = Math.min(saved.cursorCol, this.cols - 1);
       this.savedMain = null;
-      this.resize(this.cols, this.rows);
     } else {
       this.screen = this.#createScreen(this.rows, this.cols);
       this.cursorRow = 0;
@@ -323,10 +389,34 @@ export class MiniTerminalBuffer {
     this.trimmedScrollbackCount = 0;
   }
 
+  #applyExtendedColor(code, mode, colorIdx) {
+    const isFg = code === 38;
+    if (mode === 5 && colorIdx >= 0 && colorIdx <= 7) {
+      const value = String((isFg ? 30 : 40) + colorIdx);
+      if (isFg) this.sgr.fg = value;
+      else this.sgr.bg = value;
+    } else if (mode === 5 && colorIdx >= 8 && colorIdx <= 15) {
+      const value = String((isFg ? 90 : 100) + (colorIdx - 8));
+      if (isFg) this.sgr.fg = value;
+      else this.sgr.bg = value;
+    } else if (mode === 5 || mode === 2) {
+      if (isFg) this.sgr.fg = "";
+      else this.sgr.bg = "";
+    }
+  }
+
   #applySgr(raw) {
-    const codes = raw === "" ? [0] : raw.split(";").map((x) => (x === "" ? 0 : Number(x)));
-    for (let i = 0; i < codes.length; i += 1) {
-      const code = codes[i];
+    const tokens = raw === "" ? ["0"] : raw.split(";");
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token.includes(":")) {
+        const sub = token.split(":").map((x) => (x === "" ? 0 : Number(x)));
+        if ((sub[0] === 38 || sub[0] === 48) && !Number.isNaN(sub[1])) {
+          this.#applyExtendedColor(sub[0], sub[1], sub[2]);
+        }
+        continue;
+      }
+      const code = token === "" ? 0 : Number(token);
       if (Number.isNaN(code)) continue;
       if (code === 0) {
         this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
@@ -350,20 +440,17 @@ export class MiniTerminalBuffer {
       } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
         this.sgr.bg = String(code);
       } else if (code === 38 || code === 48) {
-        const mode = codes[i + 1];
+        const nextTok = tokens[i + 1];
+        const mode = nextTok !== undefined && !nextTok.includes(":")
+          ? (nextTok === "" ? 0 : Number(nextTok))
+          : NaN;
         if (mode === 5) {
-          const colorIdx = codes[i + 2];
-          if (colorIdx >= 0 && colorIdx <= 7) {
-            const base = code === 38 ? 30 : 40;
-            if (code === 38) this.sgr.fg = String(base + colorIdx);
-            else this.sgr.bg = String(base + colorIdx);
-          } else if (colorIdx >= 8 && colorIdx <= 15) {
-            const base = code === 38 ? 90 : 100;
-            if (code === 38) this.sgr.fg = String(base + (colorIdx - 8));
-            else this.sgr.bg = String(base + (colorIdx - 8));
-          }
+          const rawIdx = tokens[i + 2];
+          const colorIdx = rawIdx !== undefined && rawIdx !== "" ? Number(rawIdx) : NaN;
+          this.#applyExtendedColor(code, mode, colorIdx);
           i += 2;
         } else if (mode === 2) {
+          this.#applyExtendedColor(code, mode, NaN);
           i += 4;
         }
       }
@@ -374,6 +461,7 @@ export class MiniTerminalBuffer {
     const prefix = body[0];
     const isPrivate = prefix === "?" || prefix === ">" || prefix === "<" || prefix === "=";
     const cleanBody = isPrivate ? body.slice(1) : body;
+    if (/[ -/]/.test(cleanBody)) return;
     const nums = cleanBody === "" ? [] : cleanBody.split(";").map((x) => (x === "" ? 0 : Number(x)));
     const p1 = nums[0] || 0;
     const p2 = nums[1] || 0;
@@ -540,38 +628,42 @@ export class MiniTerminalBuffer {
   feed(text) {
     for (const ch of text) {
       const code = ch.codePointAt(0);
+      if (code === 0x18 || code === 0x1a) {
+        this.parserState = "normal";
+        this.csiBuf = "";
+        continue;
+      }
+
       if (this.parserState === "osc" || this.parserState === "dcs") {
-        if (this.oscEsc) {
-          this.oscEsc = false;
-          if (ch === "\\") {
-            this.parserState = "normal";
-          }
-          continue;
-        }
-        if (code === 0x07) {
+        if (code === 0x1b) {
+          this.parserState = "esc";
+        } else if (code === 0x9c || (this.parserState === "osc" && code === 0x07)) {
           this.parserState = "normal";
-        } else if (code === 0x1b) {
-          this.oscEsc = true;
         }
         continue;
       }
 
       if (this.parserState === "esc_charset") {
-        this.parserState = "normal";
+        if (code === 0x1b) {
+          this.parserState = "esc";
+        } else {
+          this.parserState = "normal";
+        }
         continue;
       }
 
       if (this.parserState === "esc") {
+        if (code === 0x1b) {
+          continue;
+        }
         if (ch === "[") {
           this.parserState = "csi";
           this.csiBuf = "";
         } else if (ch === "]") {
           this.parserState = "osc";
-          this.oscEsc = false;
         } else if (ch === "P" || ch === "_" || ch === "^" || ch === "X") {
           this.parserState = "dcs";
-          this.oscEsc = false;
-        } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+        } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+" || ch === "#" || ch === "%") {
           this.parserState = "esc_charset";
         } else {
           if (ch === "M") {
@@ -587,18 +679,30 @@ export class MiniTerminalBuffer {
       }
 
       if (this.parserState === "csi") {
+        if (code === 0x1b) {
+          this.parserState = "esc";
+          this.csiBuf = "";
+          continue;
+        }
         if (code >= 0x40 && code <= 0x7e) {
           this.#execCsi(ch, this.csiBuf);
           this.parserState = "normal";
           this.csiBuf = "";
-        } else {
+          continue;
+        }
+        if (code >= 0x20 && code <= 0x3f) {
           this.csiBuf += ch;
           if (this.csiBuf.length > 64) {
             this.parserState = "normal";
             this.csiBuf = "";
           }
+          continue;
         }
-        continue;
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+          continue;
+        }
+        this.parserState = "normal";
+        this.csiBuf = "";
       }
 
       if (code === 0x1b) {
@@ -893,10 +997,11 @@ export class MiniTerminalBuffer {
 
 export function stripAnsiForEcho(raw) {
   return String(raw || "")
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[()][A-Za-z0-9]/g, "")
-    .replace(/\x1b[=>78MDEc]/g, "")
+    .replace(/\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
+    .replace(/\x1b[P_^X][\s\S]*?(?:\x1b\\|\x9c)/g, "")
+    .replace(/\x1b\[[0-9;:?<>=]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[()*+#%][A-Za-z0-9]/g, "")
+    .replace(/\x1b[=>78MDEc\\]/g, "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "");
 }

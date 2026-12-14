@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bastion_core::config::is_valid_terminal_lang;
 use bastion_core::model::{
     AssetSummary, AuditEventRecord, CreateAssetRequest, CreateCredentialRequest,
     InlineCredentialInput, UpdateAssetRequest, UserRole,
@@ -257,14 +258,25 @@ struct AssetDbRow {
     proxy_chain: Vec<String>,
     host_fingerprint: Option<String>,
     tags: Vec<String>,
+    terminal_lang: Option<String>,
     created_at: i64,
+}
+
+fn normalize_asset_terminal_lang(raw: String) -> BastionResult<String> {
+    let trimmed = raw.trim().to_string();
+    if !is_valid_terminal_lang(&trimmed) {
+        return Err(BastionError::BadRequest(
+            "terminal_lang must contain only ASCII locale characters ([A-Za-z0-9._@-])".into(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 impl SshRouterInner {
     async fn load_asset_row(&self, asset_id: &str) -> BastionResult<AssetDbRow> {
         let lease = self.sqlite.acquire()?;
         let row = sqlx::query(
-            "SELECT id, name, host, port, credential_id, proxy_chain_json, host_fingerprint, tags_json, created_at
+            "SELECT id, name, host, port, credential_id, proxy_chain_json, host_fingerprint, tags_json, terminal_lang, created_at
              FROM assets WHERE id = ?",
         )
         .bind(asset_id)
@@ -656,6 +668,7 @@ fn parse_asset_row(r: sqlx::sqlite::SqliteRow) -> AssetDbRow {
         proxy_chain: serde_json::from_str(&proxy_json).unwrap_or_default(),
         host_fingerprint: r.get("host_fingerprint"),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        terminal_lang: r.get("terminal_lang"),
         created_at: r.get("created_at"),
     }
 }
@@ -670,14 +683,14 @@ impl SshRouterService for SshRouterInner {
         let lease = self.sqlite.acquire()?;
         let rows = if role == UserRole::Admin {
             sqlx::query(
-                "SELECT id, name, host, port, credential_id, proxy_chain_json, host_fingerprint, tags_json, created_at
+                "SELECT id, name, host, port, credential_id, proxy_chain_json, host_fingerprint, tags_json, terminal_lang, created_at
                  FROM assets ORDER BY created_at DESC",
             )
             .fetch_all(lease.0.pool())
             .await?
         } else {
             sqlx::query(
-                "SELECT a.id, a.name, a.host, a.port, a.credential_id, a.proxy_chain_json, a.host_fingerprint, a.tags_json, a.created_at
+                "SELECT a.id, a.name, a.host, a.port, a.credential_id, a.proxy_chain_json, a.host_fingerprint, a.tags_json, a.terminal_lang, a.created_at
                  FROM assets a
                  INNER JOIN user_asset_grants g ON g.asset_id = a.id
                  WHERE g.user_id = ?
@@ -700,6 +713,7 @@ impl SshRouterService for SshRouterInner {
                 proxy_chain: a.proxy_chain,
                 host_fingerprint: a.host_fingerprint,
                 tags: a.tags,
+                terminal_lang: a.terminal_lang,
                 created_at: a.created_at,
             })
             .collect())
@@ -731,6 +745,11 @@ impl SshRouterService for SshRouterInner {
             ));
         }
 
+        let terminal_lang = req
+            .terminal_lang
+            .map(normalize_asset_terminal_lang)
+            .transpose()?;
+
         let max_hops = {
             let lease = self.config.acquire()?;
             lease.0.config().router.max_hops
@@ -754,8 +773,8 @@ impl SshRouterService for SshRouterInner {
         };
 
         sqlx::query(
-            "INSERT INTO assets (id, name, host, port, credential_id, proxy_chain_json, tags_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO assets (id, name, host, port, credential_id, proxy_chain_json, tags_json, terminal_lang, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&name)
@@ -764,6 +783,7 @@ impl SshRouterService for SshRouterInner {
         .bind(&credential_id)
         .bind(&proxy_json)
         .bind(&tags_json)
+        .bind(&terminal_lang)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -781,6 +801,7 @@ impl SshRouterService for SshRouterInner {
             proxy_chain: req.proxy_chain,
             host_fingerprint: None,
             tags: req.tags,
+            terminal_lang,
             created_at: now,
         })
     }
@@ -828,6 +849,11 @@ impl SshRouterService for SshRouterInner {
         validate_proxy_chain(Some(asset_id), &new_chain, &graph, max_hops)?;
 
         let new_tags = req.tags.unwrap_or(existing.tags);
+        let new_terminal_lang = match req.terminal_lang {
+            None => existing.terminal_lang,
+            Some(None) => None,
+            Some(Some(raw)) => Some(normalize_asset_terminal_lang(raw)?),
+        };
         let proxy_json = serde_json::to_string(&new_chain).unwrap_or_else(|_| "[]".into());
         let tags_json = serde_json::to_string(&new_tags).unwrap_or_else(|_| "[]".into());
         let now = Utc::now().timestamp();
@@ -844,7 +870,7 @@ impl SshRouterService for SshRouterInner {
 
         sqlx::query(
             "UPDATE assets
-             SET name = ?, host = ?, port = ?, credential_id = ?, proxy_chain_json = ?, tags_json = ?, updated_at = ?
+             SET name = ?, host = ?, port = ?, credential_id = ?, proxy_chain_json = ?, tags_json = ?, terminal_lang = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&new_name)
@@ -853,6 +879,7 @@ impl SshRouterService for SshRouterInner {
         .bind(&new_cred)
         .bind(&proxy_json)
         .bind(&tags_json)
+        .bind(&new_terminal_lang)
         .bind(now)
         .bind(asset_id)
         .execute(&mut *tx)
@@ -873,6 +900,7 @@ impl SshRouterService for SshRouterInner {
             proxy_chain: new_chain,
             host_fingerprint: existing.host_fingerprint,
             tags: new_tags,
+            terminal_lang: new_terminal_lang,
             created_at: existing.created_at,
         })
     }
@@ -902,6 +930,7 @@ impl SshRouterService for SshRouterInner {
             proxy_chain: a.proxy_chain,
             host_fingerprint: a.host_fingerprint,
             tags: a.tags,
+            terminal_lang: a.terminal_lang,
             created_at: a.created_at,
         })
     }
@@ -963,9 +992,13 @@ impl SshRouterService for SshRouterInner {
         cols: u32,
         rows: u32,
     ) -> BastionResult<(Channel<Msg>, Box<dyn std::any::Any + Send + Sync>)> {
-        let terminal_lang = {
-            let lease = self.config.acquire()?;
-            lease.0.config().router.terminal_lang.trim().to_string()
+        let asset_terminal_lang = self.load_asset_row(asset_id).await?.terminal_lang;
+        let terminal_lang = match asset_terminal_lang {
+            Some(lang) => lang.trim().to_string(),
+            None => {
+                let lease = self.config.acquire()?;
+                lease.0.config().router.terminal_lang.trim().to_string()
+            }
         };
         let (target_handle, guard) = self.dial_target(asset_id).await?;
         let channel = target_handle

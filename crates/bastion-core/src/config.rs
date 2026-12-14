@@ -164,9 +164,10 @@ impl BastionConfig {
                 "router pool limits must be positive".into(),
             ));
         }
-        if self.router.terminal_lang.chars().any(|c| c.is_control()) {
+        if !is_valid_terminal_lang(&self.router.terminal_lang) {
             return Err(BastionError::Config(
-                "router.terminal_lang must not contain control characters".into(),
+                "router.terminal_lang must contain only ASCII locale characters ([A-Za-z0-9._@-])"
+                    .into(),
             ));
         }
         if self.audit.channel_capacity == 0 {
@@ -177,6 +178,13 @@ impl BastionConfig {
         compile_rules(&self.security.command_rules)?;
         Ok(())
     }
+}
+
+pub fn is_valid_terminal_lang(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
 pub fn compile_rules(rules: &[CommandRule]) -> BastionResult<Vec<CompiledCommandRule>> {
@@ -301,8 +309,20 @@ storage_dir = "./recordings"
             BastionConfig::parse_str(&minimal_toml_with_router(r#"terminal_lang = """#)).unwrap();
         assert_eq!(disabled_cfg.router.terminal_lang, "");
 
-        let bad_cfg =
-            BastionConfig::parse_str(&minimal_toml_with_router(r#"terminal_lang = "C.UTF-8\n""#));
-        assert!(bad_cfg.is_err());
+        let modifier_cfg = BastionConfig::parse_str(&minimal_toml_with_router(
+            r#"terminal_lang = "zh_CN.UTF-8@hans""#,
+        ))
+        .unwrap();
+        assert_eq!(modifier_cfg.router.terminal_lang, "zh_CN.UTF-8@hans");
+
+        for invalid in [
+            r#"terminal_lang = "C.UTF-8\n""#,
+            r#"terminal_lang = "C.UTF-8;id""#,
+            r#"terminal_lang = "C.UTF-8 foo""#,
+            r#"terminal_lang = "   ""#,
+        ] {
+            let bad_cfg = BastionConfig::parse_str(&minimal_toml_with_router(invalid));
+            assert!(bad_cfg.is_err(), "expected invalid config for {invalid}");
+        }
     }
 }

@@ -169,6 +169,7 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
             credential: None,
             proxy_chain: vec![],
             tags: vec!["dmz".into()],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -190,6 +191,7 @@ async fn full_lifecycle_auth_rbac_ticket_and_checked_shutdown() {
             credential: None,
             proxy_chain: vec![jump.id.clone()],
             tags: vec!["db".into()],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -837,6 +839,7 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
             credential: None,
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -892,19 +895,6 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     }
     assert!(!session_id.is_empty(), "must receive connected session_id");
 
-    // 验证开启终端通道时注入了 Pty::IUTF8 与默认 LANG=C.UTF-8 环境变量
-    assert!(
-        ssh_pty_modes.lock().unwrap().contains(&(Pty::IUTF8, 1)),
-        "pty request must include IUTF8 mode"
-    );
-    assert!(
-        ssh_env_requests
-            .lock()
-            .unwrap()
-            .contains(&("LANG".to_string(), "C.UTF-8".to_string())),
-        "ssh terminal session must request LANG=C.UTF-8"
-    );
-
     // 5. 发送正常命令（含 UTF-8 中文）+ Resize 控制帧 + 触发高危拦截的命令
     ws_tx
         .send(WsMsg::Binary(b"echo hello\r".to_vec().into()))
@@ -954,6 +944,19 @@ async fn end_to_end_ws_ssh_pty_filter_recording_tofu_and_kick() {
     assert!(
         output_str.contains("[SSHWARD BLOCKED]"),
         "dangerous command must be blocked: {output_str}"
+    );
+
+    // 按 SSH 通道顺序，MockSshServer 回显命令后必已处理完前置 pty_request / env_request（无异步竞态）
+    assert!(
+        ssh_pty_modes.lock().unwrap().contains(&(Pty::IUTF8, 1)),
+        "pty request must include IUTF8 mode"
+    );
+    assert!(
+        ssh_env_requests
+            .lock()
+            .unwrap()
+            .contains(&("LANG".to_string(), "C.UTF-8".to_string())),
+        "ssh terminal session must request LANG=C.UTF-8"
     );
 
     // 确认 Mock SSHD 收到了 echo hello 与中文命令，但未收到完整的 "rm -rf /\r" 回车执行
@@ -1299,6 +1302,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec!["inline".into()],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1377,6 +1381,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1422,6 +1427,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1439,6 +1445,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             credential: None,
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1462,6 +1469,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1485,6 +1493,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1509,6 +1518,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: vec![],
             tags: vec![],
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1553,6 +1563,7 @@ async fn create_and_update_asset_with_inline_credentials() {
             }),
             proxy_chain: None,
             tags: None,
+            terminal_lang: None,
         })
         .send()
         .await
@@ -1933,6 +1944,282 @@ async fn online_update_check_verify_apply_and_restart_trigger() {
     );
 
     mock_srv_task.abort();
+    handle
+        .shutdown_checked(ShutdownOptions {
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.health().pending.operations, 0);
+    assert_eq!(handle.task_metrics().tasks, 0);
+}
+
+#[tokio::test]
+async fn asset_terminal_lang_override_disable_and_inherit() {
+    let ssh_inputs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let ssh_resizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let ssh_pty_modes = Arc::new(Mutex::new(Vec::<(Pty, u32)>::new()));
+    let ssh_env_requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let mut mock_srv = MockSshServer {
+        received_inputs: ssh_inputs,
+        resizes: ssh_resizes,
+        pty_modes: ssh_pty_modes,
+        env_requests: ssh_env_requests.clone(),
+    };
+    let ssh_cfg = Arc::new(russh::server::Config {
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap(),
+        ],
+        ..Default::default()
+    });
+    let (sshd_tx, sshd_rx) = tokio::sync::oneshot::channel();
+    let sshd_task = tokio::spawn(async move {
+        let running_sshd = mock_srv.run_on_socket(ssh_cfg, &ssh_listener);
+        let _ = sshd_tx.send(running_sshd.handle());
+        let _ = running_sshd.await;
+    });
+    let sshd_handle = sshd_rx.await.unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let app_config = CompositionConfig::parse(include_str!("../config/application.toml")).unwrap();
+    let mut bastion_config =
+        BastionConfig::parse_str(include_str!("../config/sshward.toml")).unwrap();
+    bastion_config.server.listen_addr = "127.0.0.1:0".into();
+    bastion_config.server.trusted_proxies = vec![];
+    bastion_config.storage.sqlite_path = tmp.path().join("sshward.db").to_string_lossy().into();
+    bastion_config.audit.storage_dir = tmp.path().join("recordings").to_string_lossy().into();
+
+    let addr_sink = Arc::new(Mutex::new(None::<SocketAddr>));
+    let handle = build_application(BuildOptions {
+        app_config,
+        bastion_config,
+        override_master_key: Some("lang-master-key-32-chars-min!!".into()),
+        override_jwt_secret: Some("lang-jwt-secret-32-chars-min!!".into()),
+        addr_sink: Some(addr_sink.clone()),
+        restart_trigger: None,
+        update_target_exe_override: None,
+    })
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+    let http_addr = addr_sink.lock().unwrap().unwrap();
+    let base = format!("http://{http_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let login_resp: LoginResponse = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "admin", "password": "Admin@123456" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login_resp.token;
+
+    // 1. 非法 terminal_lang 校验返回 400
+    let bad_lang_res = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "bad-lang-box".into(),
+            host: ssh_addr.ip().to_string(),
+            port: ssh_addr.port(),
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "mock-ssh-pass".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+            terminal_lang: Some("C.UTF-8;id".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_lang_res.status(), 400);
+
+    // 2. 创建指定 en_US.UTF-8 的资产，建连完成 echo 往返后验证注入 en_US.UTF-8
+    let asset: AssetSummary = client
+        .post(format!("{base}/api/v1/assets"))
+        .bearer_auth(&token)
+        .json(&CreateAssetRequest {
+            name: "centos7-box".into(),
+            host: ssh_addr.ip().to_string(),
+            port: ssh_addr.port(),
+            credential_id: None,
+            credential: Some(InlineCredentialInput {
+                name: None,
+                auth_type: AuthType::Password,
+                username: "ops".into(),
+                secret: "mock-ssh-pass".into(),
+                passphrase: None,
+            }),
+            proxy_chain: vec![],
+            tags: vec![],
+            terminal_lang: Some("en_US.UTF-8".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(asset.terminal_lang.as_deref(), Some("en_US.UTF-8"));
+
+    async fn connect_and_echo(
+        client: &reqwest::Client,
+        base: &str,
+        http_addr: SocketAddr,
+        token: &str,
+        asset_id: &str,
+        probe: &str,
+    ) {
+        let ticket: TicketResponse = client
+            .post(format!("{base}/api/v1/sessions/ticket"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "asset_id": asset_id }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_url = format!(
+            "ws://{http_addr}/ws/terminal/{asset_id}?ticket={}",
+            ticket.ticket
+        );
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+        let mut connected = false;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(3), ws_rx.next())
+            .await
+            .unwrap()
+        {
+            if let WsMsg::Text(txt) = msg
+                && txt.contains("\"connected\"")
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected);
+        ws_tx
+            .send(WsMsg::Binary(format!("{probe}\r").into_bytes().into()))
+            .await
+            .unwrap();
+        let mut echoed = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(WsMsg::Binary(b)))) =
+                tokio::time::timeout(Duration::from_millis(200), ws_rx.next()).await
+            {
+                echoed.extend_from_slice(&b);
+                if String::from_utf8_lossy(&echoed).contains(probe) {
+                    break;
+                }
+            }
+        }
+        assert!(String::from_utf8_lossy(&echoed).contains(probe));
+        let _ = ws_tx.close().await;
+    }
+
+    connect_and_echo(&client, &base, http_addr, &token, &asset.id, "ping1").await;
+    assert_eq!(
+        *ssh_env_requests.lock().unwrap(),
+        vec![("LANG".to_string(), "en_US.UTF-8".to_string())]
+    );
+
+    // 省略 terminal_lang 字段的更新不应覆盖已有设置
+    let partial_updated: AssetSummary = client
+        .put(format!("{base}/api/v1/assets/{}", asset.id))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "tags": ["centos7"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        partial_updated.terminal_lang.as_deref(),
+        Some("en_US.UTF-8")
+    );
+
+    // 3. 更新为 "" 显式禁用 LANG 注入
+    let disabled: AssetSummary = client
+        .put(format!("{base}/api/v1/assets/{}", asset.id))
+        .bearer_auth(&token)
+        .json(&UpdateAssetRequest {
+            name: None,
+            host: None,
+            port: None,
+            credential_id: None,
+            credential: None,
+            proxy_chain: None,
+            tags: None,
+            terminal_lang: Some(Some("".into())),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled.terminal_lang.as_deref(), Some(""));
+
+    ssh_env_requests.lock().unwrap().clear();
+    connect_and_echo(&client, &base, http_addr, &token, &asset.id, "ping2").await;
+    assert!(
+        ssh_env_requests.lock().unwrap().is_empty(),
+        "disabled asset must not send LANG env request"
+    );
+
+    // 4. 显式传 null 恢复继承全局 router.terminal_lang (C.UTF-8)
+    let inherited: AssetSummary = client
+        .put(format!("{base}/api/v1/assets/{}", asset.id))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "terminal_lang": null }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inherited.terminal_lang, None);
+
+    ssh_env_requests.lock().unwrap().clear();
+    connect_and_echo(&client, &base, http_addr, &token, &asset.id, "ping3").await;
+    assert_eq!(
+        *ssh_env_requests.lock().unwrap(),
+        vec![("LANG".to_string(), "C.UTF-8".to_string())]
+    );
+
+    sshd_handle.shutdown("test complete".into());
+    let _ = sshd_task.await;
     handle
         .shutdown_checked(ShutdownOptions {
             timeout: Duration::from_secs(5),

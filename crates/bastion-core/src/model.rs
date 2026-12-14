@@ -194,6 +194,14 @@ pub struct SealedCredentialRecord {
     pub created_at: i64,
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAssetRequest {
     pub name: String,
@@ -208,6 +216,8 @@ pub struct CreateAssetRequest {
     pub proxy_chain: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub terminal_lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +230,8 @@ pub struct UpdateAssetRequest {
     pub credential: Option<InlineCredentialInput>,
     pub proxy_chain: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub terminal_lang: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +244,8 @@ pub struct AssetSummary {
     pub proxy_chain: Vec<String>,
     pub host_fingerprint: Option<String>,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub terminal_lang: Option<String>,
     pub created_at: i64,
 }
 

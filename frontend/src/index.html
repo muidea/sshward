@@ -562,6 +562,16 @@
         <input type="text" id="asset-tags" placeholder="prod,postgres" />
       </div>
       <div class="form-group">
+        <label class="form-label">终端 Locale (LANG)</label>
+        <select id="asset-terminal-lang-mode">
+          <option value="inherit">跟随全局配置 (router.terminal_lang)</option>
+          <option value="custom">指定 Locale（如 en_US.UTF-8）</option>
+          <option value="disable">禁用 LANG 注入（保留远端默认）</option>
+        </select>
+        <input type="text" id="asset-terminal-lang" class="mono hidden" placeholder="例如 en_US.UTF-8 或 zh_CN.UTF-8" />
+        <div class="form-hint">针对 CentOS 7 / RHEL 7 / macOS 等不含 C.UTF-8 的主机，可单独指定 en_US.UTF-8 或禁用注入，避免覆盖系统默认 locale。</div>
+      </div>
+      <div class="form-group">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
           <label class="form-label">登录凭证</label>
           <div class="subtabs">

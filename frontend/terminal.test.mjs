@@ -319,9 +319,10 @@ test("getCommandSuggestions supports sudo prefix, expanded catalog, and secret b
   assert.deepEqual(getCommandSuggestions("export SECRET_KEY=abc", [], 6), []);
 });
 
-test("stripAnsiForEcho removes CSI, OSC, charset, and 2-byte ESC sequences", () => {
-  const raw = "\x1b]0;title\x07\x1b(B\x1b[32mops@box\x1b[0m:~$ \x1b=docker ps\r\n";
+test("stripAnsiForEcho removes CSI, OSC, DCS, private CSI, charset, and 2-byte ESC sequences", () => {
+  const raw = "\x1b]0;title\x07\x1bP+q436f\x1b\\\x1b[>4;m\x1b(B\x1b[32mops@box\x1b[0m:~$ \x1b=docker ps\r\n";
   assert.equal(stripAnsiForEcho(raw), "ops@box:~$ docker ps\n");
+  assert.equal(stripAnsiForEcho("\x1b[>4;m\x1bP+q436f\x1b\\hello"), "hello");
 });
 
 test("MiniTerminalBuffer cursorPrefixRaw preserves Tab-completed trailing spaces and handles spaced prompts", () => {
@@ -368,7 +369,7 @@ test("isNormalShellPrompt only matches true empty shell prompts and rejects arbi
   }
 });
 
-test("charDisplayWidth classifies ASCII, CJK wide/fullwidth, and combining marks", () => {
+test("charDisplayWidth classifies ASCII, CJK wide/fullwidth, combining marks, and wide emoji", () => {
   assert.equal(charDisplayWidth("a"), 1);
   assert.equal(charDisplayWidth(" "), 1);
   assert.equal(charDisplayWidth("中"), 2);
@@ -376,7 +377,12 @@ test("charDisplayWidth classifies ASCII, CJK wide/fullwidth, and combining marks
   assert.equal(charDisplayWidth("，"), 2);
   assert.equal(charDisplayWidth("Ａ"), 2);
   assert.equal(charDisplayWidth("\u0301"), 0);
+  assert.equal(charDisplayWidth("\u3099"), 0);
+  assert.equal(charDisplayWidth("\u302a"), 0);
   assert.equal(charDisplayWidth("\x07"), 0);
+  assert.equal(charDisplayWidth("🚀"), 2);
+  assert.equal(charDisplayWidth("✅"), 2);
+  assert.equal(charDisplayWidth("❌"), 2);
 });
 
 test("MiniTerminalBuffer tracks CJK 2-column width and Vim incremental updates", () => {
@@ -444,4 +450,62 @@ test("MiniTerminalBuffer supports scroll regions, IL/DL/RI, private CSI, DCS, an
   assert.ok(!html.includes("ansi-dim"));
   assert.ok(!html.includes("ansi-inv"));
   assert.ok(html.includes("ansi-fg-37"));
+});
+
+test("MiniTerminalBuffer handles scrollBottom IL/DL, main-screen DL scrollback, VT500 recovery, 256-color reset, CSI intermediates, and post-resize altScreen exit", () => {
+  // CSI M / CSI L at scrollBottom row clears the bottom line without touching status row
+  const b1 = new MiniTerminalBuffer(40, 8);
+  b1.feed("\x1b[?1049h\x1b[1;7r\x1b[8;1HSTATUS");
+  b1.feed("\x1b[7;1HBOTTOM_LINE\x1b[7;1H\x1b[1M");
+  assert.equal(b1.getPlainText().split("\n")[6], "");
+  assert.equal(b1.getPlainText().split("\n")[7], "STATUS");
+  b1.feed("\x1b[7;1HBOTTOM_LINE2\x1b[7;1H\x1b[1L");
+  assert.equal(b1.getPlainText().split("\n")[6], "");
+  assert.equal(b1.getPlainText().split("\n")[7], "STATUS");
+
+  // Main screen CSI M at row 0 deletes in place without polluting scrollback
+  const b2 = new MiniTerminalBuffer(40, 8);
+  b2.feed("line1\r\nline2\r\nline3\x1b[1;1H\x1b[1M");
+  assert.equal(b2.scrollback.length, 0);
+  assert.equal(b2.getPlainText(), "line2\nline3");
+
+  // VT500 recovery: ESC ESC \, aborted DCS -> CSI, BEL inside DCS, C1 ST, CAN, interrupted CSI
+  const b3 = new MiniTerminalBuffer(40, 8);
+  b3.feed("\x1bPfoo\x1b\x1b\\A");
+  b3.feed("\x1bPbroken\x1b[1;2HB");
+  b3.feed("\x1bPdata\x07more\x1b\\C");
+  b3.feed("\x1bPdata\u009cD");
+  b3.feed("\x1bPfoo\x18E");
+  b3.feed("\x1b[12\x1b[32mF");
+  assert.equal(b3.getPlainText(), "ABCDEF");
+  assert.equal(b3.parserState, "normal");
+
+  // Unmapped 256-color / truecolor SGR clears previous color; colon subparams & bright bg work
+  const b4 = new MiniTerminalBuffer(40, 8);
+  b4.feed("\x1b[31mRED\x1b[38;5;242mGRAY\x1b[38:5:7mW\x1b[48;5;9mB\x1b[0m\x1b[34mBLUE\x1b[38;2;10;20;30mPLAIN");
+  const html4 = b4.renderHtml({ focused: false });
+  assert.ok(!html4.includes('ansi-fg-31">REDGRAY'));
+  assert.ok(html4.includes(">GRAY<"));
+  assert.ok(html4.includes('ansi-fg-37">W<'));
+  assert.ok(html4.includes('ansi-bg-101">B<'));
+  assert.ok(!html4.includes('ansi-fg-34">BLUEPLAIN'));
+  assert.ok(html4.includes(">PLAIN<"));
+
+  // CSI sequences with intermediate bytes (0x20..0x2f) must not dispatch to @ / r
+  const b5 = new MiniTerminalBuffer(40, 8);
+  b5.feed("\x1b[1;7r\x1b[8;1HKEEP\x1b[1;1HABCDEF\x1b[1;1H\x1b[2 @\x1b[1;1;5;10;7$r");
+  assert.equal(b5.getPlainText().split("\n")[0], "ABCDEF");
+  assert.equal(b5.scrollTop, 0);
+  assert.equal(b5.scrollBottom, 6);
+
+  // Resizing while in altScreen resizes savedMain upon leaving altScreen
+  const b6 = new MiniTerminalBuffer(40, 10);
+  b6.feed("main screen text\x1b[?1049h");
+  b6.resize(60, 12);
+  b6.feed("\x1b[?1049l");
+  assert.equal(b6.rows, 12);
+  assert.equal(b6.cols, 60);
+  assert.equal(b6.screen.length, 12);
+  assert.equal(b6.screen[0].length, 60);
+  assert.ok(b6.getPlainText().startsWith("main screen text"));
 });
