@@ -3,16 +3,24 @@ import assert from "node:assert/strict";
 import {
   MiniTerminalBuffer,
   advanceCastReplay,
+  applyTerminalConnectFailure,
+  applyTerminalSocketClose,
+  applyTerminalSocketError,
+  beginTerminalConnect,
+  cancelOrDisconnectTerminal,
   charDisplayWidth,
   detectNonShellReplPrompt,
   detectSensitivePrompt,
+  detachTerminalSocket,
   extractCommandFromPromptRow,
   getCommandSuggestions,
   isMaskedEchoChunk,
   isNormalShellPrompt,
   isSensitiveCommandLine,
   renderCastFrameHtml,
+  shouldOpenAssetTriggerConnect,
   shouldReconnectTerminalOnKeydown,
+  shouldStartTerminalConnect,
   stripAnsiForEcho,
 } from "./src/terminal.js";
 
@@ -536,12 +544,169 @@ test("shouldReconnectTerminalOnKeydown allows plain Enter only on disconnected a
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, isComposing: true }), false);
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, keyCode: 229 }), false);
 
-  // Must not trigger outside workbench, without active tab, with overlay, on other control, or on other keys
+  // Must not trigger outside workbench, without active tab, with overlay, on other control, or when defaultPrevented
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, currentView: "assets" }), false);
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, hasActiveTab: false }), false);
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, hasOpenOverlay: true }), false);
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, targetIsOtherControl: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, defaultPrevented: true }), false);
   assert.equal(shouldReconnectTerminalOnKeydown({ ...base, key: " " }), false);
+});
+
+test("MiniTerminalBuffer writeSystemLine resets SGR and avoids overwriting non-empty rows", () => {
+  // 1. Stale reverse/background SGR must not leak into system line
+  const b1 = new MiniTerminalBuffer(80, 10);
+  b1.feed("\x1b[7;41mALERT");
+  b1.writeSystemLine("[SSHWard] disconnected", "warn");
+  const html1 = b1.renderHtml({ focused: false });
+  assert.ok(html1.includes('ansi-fg-33">[SSHWard] disconnected</span>'));
+  assert.ok(!html1.includes('ansi-bg-41">[SSHWard]'));
+  assert.ok(!html1.includes('ansi-inv">[SSHWard]'));
+
+  // 2. Trailing \r leaves cursorCol=0 on non-empty row: writeSystemLine must advance line first
+  const b2 = new MiniTerminalBuffer(80, 10);
+  b2.feed("Progress 50%\r");
+  assert.equal(b2.cursorCol, 0);
+  b2.writeSystemLine("[SSHWard] done", "sys");
+  assert.deepEqual(b2.getPlainText().split("\n"), ["Progress 50%", "[SSHWard] done", ""]);
+
+  // 3. Cursor moved up above later non-empty rows: writeSystemLine appends below existing output
+  const b3 = new MiniTerminalBuffer(80, 10);
+  b3.feed("line-0\r\nline-1\r\nline-2\x1b[2A");
+  assert.equal(b3.cursorRow, 0);
+  b3.writeSystemLine("[SSHWard] system notice", "err");
+  assert.deepEqual(b3.getPlainText().split("\n"), [
+    "line-0",
+    "line-1",
+    "line-2",
+    "[SSHWard] system notice",
+    "",
+  ]);
+});
+
+test("Terminal connection state machine handles initial connect, dedup, altScreen disconnect, manual cancel, and failure", () => {
+  const makeRt = () => ({
+    ws: null,
+    connectSeq: 0,
+    status: "idle",
+    tuiMode: false,
+    lastErrorShown: false,
+    replMode: false,
+    forceScrollBottom: false,
+    buffer: new MiniTerminalBuffer(80, 12),
+  });
+  const makeMockWs = (readyState = 1) => {
+    let closedCount = 0;
+    return {
+      readyState,
+      onopen: () => {},
+      onmessage: () => {},
+      onerror: () => {},
+      onclose: () => {},
+      close() {
+        closedCount += 1;
+        this.readyState = 3;
+      },
+      get closedCount() {
+        return closedCount;
+      },
+    };
+  };
+
+  // P0 regression guard: newly initialized idle runtime must pass open trigger and start connect
+  const rt = makeRt();
+  assert.equal(shouldOpenAssetTriggerConnect(rt), true);
+  assert.equal(shouldStartTerminalConnect(rt), true);
+  const first = beginTerminalConnect(rt, { preserveHistory: false });
+  assert.deepEqual(first, { started: true, seq: 1 });
+  assert.equal(rt.status, "connecting");
+
+  // While ticket is in flight (status="connecting", ws=null), duplicate open/Enter must be suppressed
+  assert.equal(shouldOpenAssetTriggerConnect(rt), false);
+  assert.equal(shouldStartTerminalConnect(rt, { force: false }), false);
+  assert.deepEqual(beginTerminalConnect(rt, { preserveHistory: true, force: false }), { started: false, seq: 1 });
+  assert.equal(shouldReconnectTerminalOnKeydown({ key: "Enter", status: rt.status }), false);
+
+  // Forced reconnect increments seq and works
+  const forced = beginTerminalConnect(rt, { preserveHistory: true, force: true });
+  assert.deepEqual(forced, { started: true, seq: 2 });
+
+  // Active CONNECTING socket cancelled via Disconnect: handlers detached, status immediately closed, Enter ready
+  const connectingWs = makeMockWs(0);
+  rt.ws = connectingWs;
+  const cancelled = cancelOrDisconnectTerminal(rt);
+  assert.equal(cancelled.changed, true);
+  assert.equal(cancelled.wasConnecting, true);
+  assert.equal(connectingWs.closedCount, 1);
+  assert.equal(connectingWs.onopen, null);
+  assert.equal(connectingWs.onmessage, null);
+  assert.equal(connectingWs.onerror, null);
+  assert.equal(connectingWs.onclose, null);
+  assert.equal(rt.ws, null);
+  assert.equal(rt.connectSeq, 3);
+  assert.equal(rt.status, "closed");
+  assert.ok(rt.buffer.getPlainText().includes("已取消当前建连"));
+  assert.equal(shouldReconnectTerminalOnKeydown({ key: "Enter", status: rt.status }), true);
+  assert.equal(shouldOpenAssetTriggerConnect(rt), true);
+
+  // Reconnect via Enter -> open -> enter altScreen (vim) -> socket error + close(1006)
+  const reconn = beginTerminalConnect(rt, { preserveHistory: true });
+  assert.deepEqual(reconn, { started: true, seq: 4 });
+  const openWs = makeMockWs(1);
+  rt.ws = openWs;
+  rt.status = "open";
+  assert.equal(shouldOpenAssetTriggerConnect(rt), false);
+  rt.buffer.feed("ops@host:~$ vim app.py\r\n\x1b[?1049hVIM ALT SCREEN");
+  rt.tuiMode = rt.buffer.altScreen;
+  assert.equal(rt.buffer.altScreen, true);
+
+  applyTerminalSocketError(rt);
+  applyTerminalSocketClose(rt, { code: 1006, reason: "" });
+  assert.equal(rt.ws, null);
+  assert.equal(rt.status, "closed");
+  assert.equal(rt.tuiMode, false);
+  assert.equal(rt.buffer.altScreen, false);
+  const afterAltClose = rt.buffer.getPlainText();
+  assert.ok(afterAltClose.includes("ops@host:~$ vim app.py"));
+  assert.ok(afterAltClose.includes("[SSHWARD ERROR]"));
+  assert.ok(afterAltClose.includes("连接已关闭 (code=1006)。按 Enter 键可直接重新连接。"));
+  assert.ok(!afterAltClose.includes("VIM ALT SCREEN"));
+  assert.ok(!afterAltClose.includes("若服务器拒绝认证"));
+
+  // Next Enter reconnect preserves both shell history AND altScreen disconnect diagnostics
+  const afterCloseReconn = beginTerminalConnect(rt, { preserveHistory: true });
+  assert.deepEqual(afterCloseReconn, { started: true, seq: 5 });
+  const afterPreserve = rt.buffer.getPlainText();
+  assert.ok(afterPreserve.includes("ops@host:~$ vim app.py"));
+  assert.ok(afterPreserve.includes("[SSHWARD ERROR]"));
+
+  // Simulated connect failure (e.g. HTTP 502): status="error", Retry via Enter allowed, history preserved
+  applyTerminalConnectFailure(rt, "HTTP 502");
+  assert.equal(rt.status, "error");
+  assert.ok(rt.buffer.getPlainText().includes("建连失败: HTTP 502"));
+  assert.equal(shouldReconnectTerminalOnKeydown({ key: "Enter", status: rt.status }), true);
+
+  // Manual disconnect on OPEN or half-open CLOSING socket immediately moves to closed & exits altScreen
+  const closingWs = makeMockWs(2);
+  rt.ws = closingWs;
+  rt.status = "open";
+  assert.equal(shouldOpenAssetTriggerConnect(rt), true);
+  rt.buffer.feed("\x1b[?1049htop screen");
+  rt.tuiMode = true;
+  const disc = cancelOrDisconnectTerminal(rt);
+  assert.equal(disc.changed, true);
+  assert.equal(disc.wasConnecting, false);
+  assert.equal(closingWs.closedCount, 1);
+  assert.equal(rt.status, "closed");
+  assert.equal(rt.tuiMode, false);
+  assert.equal(rt.buffer.altScreen, false);
+  assert.ok(rt.buffer.getPlainText().includes("已主动断开终端连接"));
+  assert.equal(detachTerminalSocket(rt), false);
+
+  // 1006 close without prior error includes auth hint
+  rt.lastErrorShown = false;
+  applyTerminalSocketClose(rt, { code: 1006, reason: "" });
+  assert.ok(rt.buffer.getPlainText().includes("若服务器拒绝认证"));
 });
 
 test("MiniTerminalBuffer writeSystemLine starts on new line after prompt and prepareForReconnect preserves history", () => {

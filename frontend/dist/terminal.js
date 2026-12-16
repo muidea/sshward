@@ -218,10 +218,16 @@ export class MiniTerminalBuffer {
   }
 
   writeSystemLine(text, kind = "sys") {
-    const prefix = kind === "err" ? "\x1b[31m" : kind === "warn" ? "\x1b[33m" : "\x1b[36m";
+    const prefix = kind === "err" ? "\x1b[0;31m" : kind === "warn" ? "\x1b[0;33m" : "\x1b[0;36m";
     this.parserState = "normal";
     this.csiBuf = "";
-    const leading = this.cursorCol > 0 ? "\r\n" : "";
+    const lastNonEmpty = this.#getLastNonEmptyScreenRow();
+    if (this.cursorRow < lastNonEmpty) {
+      this.cursorRow = lastNonEmpty;
+      this.cursorCol = this.cols;
+    }
+    const rowHasText = this.#rowText(this.screen[this.cursorRow]).length > 0;
+    const leading = (this.cursorCol > 0 || rowHasText) ? "\r\n" : "";
     this.feed(`${leading}${prefix}${text}\x1b[0m\r\n`);
   }
 
@@ -1414,19 +1420,126 @@ export function shouldReconnectTerminalOnKeydown({
   repeat = false,
   isComposing = false,
   keyCode = 0,
+  defaultPrevented = false,
   status = "",
   currentView = "workbench",
   hasActiveTab = true,
   hasOpenOverlay = false,
   targetIsOtherControl = false,
 } = {}) {
-  if (key !== "Enter") return false;
+  if (defaultPrevented || key !== "Enter") return false;
   if (ctrlKey || metaKey || altKey || shiftKey || repeat) return false;
   if (isComposing || keyCode === 229) return false;
   if (currentView !== "workbench" || !hasActiveTab || hasOpenOverlay || targetIsOtherControl) {
     return false;
   }
   return status === "closed" || status === "error";
+}
+
+export function shouldStartTerminalConnect(rt, { force = false } = {}) {
+  if (!rt) return false;
+  if (!force && rt.status === "connecting") return false;
+  return true;
+}
+
+export function shouldOpenAssetTriggerConnect(rt) {
+  if (!rt || rt.status === "connecting") return false;
+  return !rt.ws || rt.ws.readyState === 2 || rt.ws.readyState === 3;
+}
+
+export function detachTerminalSocket(rt) {
+  if (!rt?.ws) return false;
+  const ws = rt.ws;
+  ws.onopen = null;
+  ws.onmessage = null;
+  ws.onerror = null;
+  ws.onclose = null;
+  try {
+    ws.close();
+  } catch (_) {}
+  rt.ws = null;
+  return true;
+}
+
+export function beginTerminalConnect(rt, { preserveHistory = false, force = false } = {}) {
+  if (!shouldStartTerminalConnect(rt, { force })) {
+    return { started: false, seq: rt?.connectSeq || 0 };
+  }
+  rt.connectSeq = (rt.connectSeq || 0) + 1;
+  const seq = rt.connectSeq;
+  detachTerminalSocket(rt);
+  rt.status = "connecting";
+  rt.tuiMode = false;
+  rt.lastErrorShown = false;
+  rt.replMode = false;
+  rt.forceScrollBottom = true;
+  if (preserveHistory) {
+    rt.buffer?.prepareForReconnect();
+  } else {
+    rt.buffer?.clear();
+  }
+  return { started: true, seq };
+}
+
+export function cancelOrDisconnectTerminal(rt) {
+  if (!rt || (rt.status !== "open" && rt.status !== "connecting" && !rt.ws)) {
+    return { changed: false, wasConnecting: false, message: "" };
+  }
+  const wasConnecting = rt.status === "connecting";
+  rt.connectSeq = (rt.connectSeq || 0) + 1;
+  detachTerminalSocket(rt);
+  rt.status = "closed";
+  rt.tuiMode = false;
+  rt.forceScrollBottom = true;
+  rt.buffer?.prepareForReconnect();
+  const message = wasConnecting
+    ? "[SSHWard] 已取消当前建连。按 Enter 键可直接重新连接。"
+    : "[SSHWard] 已主动断开终端连接。按 Enter 键可直接重新连接。";
+  rt.buffer?.writeSystemLine(message, "warn");
+  return { changed: true, wasConnecting, message };
+}
+
+export function applyTerminalSocketError(
+  rt,
+  message = "[SSHWARD ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。",
+) {
+  if (!rt) return;
+  rt.lastErrorShown = true;
+  if (rt.buffer?.altScreen) {
+    rt.buffer.prepareForReconnect();
+    rt.tuiMode = false;
+  }
+  rt.buffer?.writeSystemLine(message, "err");
+}
+
+export function applyTerminalSocketClose(rt, ev) {
+  if (!rt) return { reasonSuffix: "" };
+  rt.ws = null;
+  rt.status = "closed";
+  rt.tuiMode = false;
+  rt.forceScrollBottom = true;
+  rt.buffer?.prepareForReconnect();
+  const reasonSuffix = ev && (ev.code !== 1000 || ev.reason)
+    ? ` (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`
+    : "";
+  rt.buffer?.writeSystemLine(`[SSHWard] 终端 WebSocket 连接已关闭${reasonSuffix}。按 Enter 键可直接重新连接。`, "warn");
+  if (ev && ev.code === 1006 && !rt.lastErrorShown) {
+    rt.buffer?.writeSystemLine(
+      "[提示] 若服务器拒绝认证，请确认凭证认证方式（Private Key / Password）与目标主机配置匹配。",
+      "warn",
+    );
+  }
+  return { reasonSuffix };
+}
+
+export function applyTerminalConnectFailure(rt, errMessage) {
+  if (!rt) return;
+  rt.ws = null;
+  rt.status = "error";
+  rt.tuiMode = false;
+  rt.forceScrollBottom = true;
+  rt.buffer?.prepareForReconnect();
+  rt.buffer?.writeSystemLine(`[SSHWard] 建连失败: ${errMessage}（按 Enter 键可重试连接）`, "err");
 }
 
 export function renderCastFrameHtml(cast, targetTime) {
