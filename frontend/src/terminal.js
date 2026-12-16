@@ -1436,6 +1436,11 @@ export function shouldReconnectTerminalOnKeydown({
   return status === "closed" || status === "error";
 }
 
+export function shouldReconnectTerminalOnInput(text, options = {}) {
+  if (text !== "\n" && text !== "\r") return false;
+  return shouldReconnectTerminalOnKeydown({ ...options, key: "Enter" });
+}
+
 export function shouldStartTerminalConnect(rt, { force = false } = {}) {
   if (!rt) return false;
   if (!force && rt.status === "connecting") return false;
@@ -1499,17 +1504,19 @@ export function cancelOrDisconnectTerminal(rt) {
   return { changed: true, wasConnecting, message };
 }
 
+export function writeTerminalFatalNotice(rt, message, kind = "err") {
+  if (!rt) return;
+  rt.lastErrorShown = true;
+  rt.tuiMode = false;
+  rt.buffer?.prepareForReconnect();
+  rt.buffer?.writeSystemLine(message, kind);
+}
+
 export function applyTerminalSocketError(
   rt,
   message = "[SSHWARD ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。",
 ) {
-  if (!rt) return;
-  rt.lastErrorShown = true;
-  if (rt.buffer?.altScreen) {
-    rt.buffer.prepareForReconnect();
-    rt.tuiMode = false;
-  }
-  rt.buffer?.writeSystemLine(message, "err");
+  writeTerminalFatalNotice(rt, message, "err");
 }
 
 export function applyTerminalSocketClose(rt, ev) {

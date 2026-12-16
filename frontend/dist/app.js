@@ -17,9 +17,11 @@ import {
   isNormalShellPrompt,
   isSensitiveCommandLine,
   shouldOpenAssetTriggerConnect,
+  shouldReconnectTerminalOnInput,
   shouldReconnectTerminalOnKeydown,
   shouldStartTerminalConnect,
   stripAnsiForEcho,
+  writeTerminalFatalNotice,
 } from "./terminal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -85,7 +87,7 @@ const state = {
   assetSearch: "",
   openTabIds: [],
   activeTabAssetId: null,
-  terminals: new Map(), // assetId -> { ws, status, sessionId, tuiMode, blockedCount, lastErrorShown, buffer, lineBuf, pendingRender }
+  terminals: new Map(), // assetId -> { ws, connectSeq, status (idle|connecting|open|closed|error), sessionId, tuiMode, blockedCount, lastErrorShown, buffer, lineBuf, pendingRender }
   sftpState: new Map(), // assetId -> { cwd, entries }
 
   termFocused: false,
@@ -637,9 +639,16 @@ async function connectTerminalWs(assetId, { preserveHistory = false, force = fal
     socket.onopen = () => {
       if (state.terminals.get(assetId) !== rt || rt.ws !== socket || rt.connectSeq !== seq) return;
       rt.status = "open";
-      syncTerminalGridSize(true);
+      syncTerminalGridSize(true, assetId);
       renderWorkbenchAll();
-      focusTerminalIme();
+      if (
+        state.currentView === "workbench"
+        && state.activeTabAssetId === assetId
+        && !hasOpenOverlay()
+        && getTerminalSelectedText().length === 0
+      ) {
+        focusTerminalIme();
+      }
     };
 
     socket.onmessage = (ev) => {
@@ -652,27 +661,12 @@ async function connectTerminalWs(assetId, { preserveHistory = false, force = fal
             rt.buffer.writeSystemLine(`[SSHWard] SSH 会话已就绪 (session_id=${rt.sessionId})`, "sys");
             loadAssets().catch(() => {});
           } else if (msg.type === "kicked") {
-            rt.lastErrorShown = true;
-            if (rt.buffer.altScreen) {
-              rt.buffer.prepareForReconnect();
-              rt.tuiMode = false;
-            }
-            rt.buffer.writeSystemLine(`[SSHWARD KICKED] ${msg.reason || "Terminated by admin"}`, "err");
+            writeTerminalFatalNotice(rt, `[SSHWARD KICKED] ${msg.reason || "Terminated by admin"}`, "err");
             showToast(`${asset.name} 会话已被管理员中断`, "danger");
           } else if (msg.type === "timeout") {
-            rt.lastErrorShown = true;
-            if (rt.buffer.altScreen) {
-              rt.buffer.prepareForReconnect();
-              rt.tuiMode = false;
-            }
-            rt.buffer.writeSystemLine(`[SSHWARD TIMEOUT] ${msg.reason || "Session idle timeout"}`, "warn");
+            writeTerminalFatalNotice(rt, `[SSHWARD TIMEOUT] ${msg.reason || "Session idle timeout"}`, "warn");
           } else if (msg.type === "error") {
-            rt.lastErrorShown = true;
-            if (rt.buffer.altScreen) {
-              rt.buffer.prepareForReconnect();
-              rt.tuiMode = false;
-            }
-            rt.buffer.writeSystemLine(`[SSHWARD ERROR] ${msg.message || "Unknown error"}`, "err");
+            writeTerminalFatalNotice(rt, `[SSHWARD ERROR] ${msg.message || "Unknown error"}`, "err");
             showToast(msg.message || "SSH 连接错误", "danger");
           }
         } catch (_) {
@@ -886,11 +880,11 @@ function measureTerminalGrid() {
   return { cols, rows };
 }
 
-function syncTerminalGridSize(forceSend = false) {
+function syncTerminalGridSize(forceSend = false, targetAssetId = state.activeTabAssetId) {
   const size = measureTerminalGrid();
   const changed = size.cols !== state.lastPtySize.cols || size.rows !== state.lastPtySize.rows;
   state.lastPtySize = size;
-  const rt = state.terminals.get(state.activeTabAssetId);
+  const rt = state.terminals.get(targetAssetId);
   if (!rt) return;
   const bufChanged = rt.buffer.resize(size.cols, size.rows);
   if ((changed || bufChanged || forceSend) && rt.ws?.readyState === WebSocket.OPEN) {
@@ -898,7 +892,7 @@ function syncTerminalGridSize(forceSend = false) {
       rt.ws.send(JSON.stringify({ type: "resize", cols: size.cols, rows: size.rows }));
     } catch (_) {}
   }
-  if (bufChanged) renderTerminalLiveOnly();
+  if (bufChanged && targetAssetId === state.activeTabAssetId) renderTerminalLiveOnly();
 }
 
 function sendRawToActiveTerminal(text) {
@@ -3157,8 +3151,26 @@ function bindEvents() {
     const txt = ime.value;
     ime.value = "";
     if (!txt) return;
+    const rt = state.terminals.get(state.activeTabAssetId);
+    if (txt === "\n" || txt === "\r") {
+      if (
+        rt
+        && shouldReconnectTerminalOnInput(txt, {
+          status: rt.status,
+          currentView: state.currentView,
+          hasActiveTab: true,
+          hasOpenOverlay: hasOpenOverlay(),
+          targetIsOtherControl: false,
+        })
+      ) {
+        reconnectActiveTerminal({ force: false });
+        return;
+      }
+      if (rt && rt.status !== "open") {
+        return;
+      }
+    }
     if (sendRawToActiveTerminal(txt)) {
-      const rt = state.terminals.get(state.activeTabAssetId);
       if (rt && !rt.tuiMode) {
         recordPrintableInput(rt, txt);
       }
@@ -3272,7 +3284,7 @@ function bindEvents() {
     if (e.ctrlKey && !e.metaKey && !e.altKey && key.length === 1 && keyLower >= "a" && keyLower <= "z") {
       e.preventDefault();
       const code = keyLower.charCodeAt(0) - 96;
-      sendRawToActiveTerminal(String.fromCharCode(code));
+      if (!sendRawToActiveTerminal(String.fromCharCode(code))) return;
       if (code === 0x03 || code === 0x04 || code === 0x15) {
         resetInputLineState(rt, { clearSensitive: true });
         scheduleTerminalRender(rt);
@@ -3309,7 +3321,7 @@ function bindEvents() {
       if (rt.status !== "open") {
         return;
       }
-      sendRawToActiveTerminal("\r");
+      if (!sendRawToActiveTerminal("\r")) return;
       if (!rt.tuiMode) {
         if (!rt.sensitiveMode && !rt.lineContainsSecret && !rt.replMode) {
           const cmdToSave = (!rt.lineSyncBroken && rt.lineEchoConfirmed)
@@ -3324,7 +3336,7 @@ function bindEvents() {
       }
     } else if (key === "Backspace") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x7f");
+      if (!sendRawToActiveTerminal("\x7f")) return;
       if (!rt.tuiMode && !rt.sensitiveMode) {
         if (rt.lineBuf.length > 0) {
           const chars = [...rt.lineBuf];
@@ -3346,19 +3358,20 @@ function bindEvents() {
     } else if (key === "Tab") {
       // Tab 永久归还远端 Shell 原生补全
       e.preventDefault();
-      sendRawToActiveTerminal("\t");
+      if (!sendRawToActiveTerminal("\t")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
         scheduleTerminalRender(rt);
       }
     } else if (key === "Escape") {
+      if (hasOpenOverlay()) return;
       e.preventDefault();
       e.stopPropagation();
       sendRawToActiveTerminal("\x1b");
     } else if (key === "ArrowUp") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[A");
+      if (!sendRawToActiveTerminal("\x1b[A")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3366,7 +3379,7 @@ function bindEvents() {
       }
     } else if (key === "ArrowDown") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[B");
+      if (!sendRawToActiveTerminal("\x1b[B")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3374,7 +3387,7 @@ function bindEvents() {
       }
     } else if (key === "ArrowRight") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[C");
+      if (!sendRawToActiveTerminal("\x1b[C")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3382,7 +3395,7 @@ function bindEvents() {
       }
     } else if (key === "ArrowLeft") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[D");
+      if (!sendRawToActiveTerminal("\x1b[D")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3390,7 +3403,7 @@ function bindEvents() {
       }
     } else if (key === "Home") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[H");
+      if (!sendRawToActiveTerminal("\x1b[H")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3398,7 +3411,7 @@ function bindEvents() {
       }
     } else if (key === "End") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[F");
+      if (!sendRawToActiveTerminal("\x1b[F")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();
@@ -3406,7 +3419,7 @@ function bindEvents() {
       }
     } else if (key === "Delete") {
       e.preventDefault();
-      sendRawToActiveTerminal("\x1b[3~");
+      if (!sendRawToActiveTerminal("\x1b[3~")) return;
       if (!rt.tuiMode) {
         rt.lineSyncBroken = true;
         clearSuggestionsUI();

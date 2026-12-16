@@ -19,9 +19,11 @@ import {
   isSensitiveCommandLine,
   renderCastFrameHtml,
   shouldOpenAssetTriggerConnect,
+  shouldReconnectTerminalOnInput,
   shouldReconnectTerminalOnKeydown,
   shouldStartTerminalConnect,
   stripAnsiForEcho,
+  writeTerminalFatalNotice,
 } from "./src/terminal.js";
 
 test("detectSensitivePrompt identifies password, passphrase, and MFA/OTP prompts", () => {
@@ -707,6 +709,78 @@ test("Terminal connection state machine handles initial connect, dedup, altScree
   rt.lastErrorShown = false;
   applyTerminalSocketClose(rt, { code: 1006, reason: "" });
   assert.ok(rt.buffer.getPlainText().includes("若服务器拒绝认证"));
+
+  // P3 first-connect failure history preservation (never reached open -> reopening existing tab preserves failure)
+  const freshRt = makeRt();
+  assert.deepEqual(beginTerminalConnect(freshRt, { preserveHistory: false }), { started: true, seq: 1 });
+  applyTerminalConnectFailure(freshRt, "HTTP 502");
+  assert.equal(freshRt.status, "error");
+  assert.deepEqual(beginTerminalConnect(freshRt, { preserveHistory: true }), { started: true, seq: 2 });
+  assert.ok(freshRt.buffer.getPlainText().includes("建连失败: HTTP 502"));
+});
+
+test("shouldReconnectTerminalOnInput triggers only on single newline/CR when disconnected", () => {
+  const base = {
+    status: "closed",
+    currentView: "workbench",
+    hasActiveTab: true,
+    hasOpenOverlay: false,
+    targetIsOtherControl: false,
+  };
+  assert.equal(shouldReconnectTerminalOnInput("\n", base), true);
+  assert.equal(shouldReconnectTerminalOnInput("\r", { ...base, status: "error" }), true);
+
+  assert.equal(shouldReconnectTerminalOnInput("a", base), false);
+  assert.equal(shouldReconnectTerminalOnInput("\r\n", base), false);
+  assert.equal(shouldReconnectTerminalOnInput("ls\n", base), false);
+  assert.equal(shouldReconnectTerminalOnInput("\n", { ...base, status: "open" }), false);
+  assert.equal(shouldReconnectTerminalOnInput("\n", { ...base, status: "connecting" }), false);
+  assert.equal(shouldReconnectTerminalOnInput("\n", { ...base, hasOpenOverlay: true }), false);
+  assert.equal(shouldReconnectTerminalOnInput("\n", { ...base, currentView: "assets" }), false);
+});
+
+test("writeTerminalFatalNotice clears custom scroll region, exits altScreen, and preserves history", () => {
+  const rt = {
+    ws: null,
+    connectSeq: 1,
+    status: "open",
+    tuiMode: false,
+    lastErrorShown: false,
+    replMode: false,
+    forceScrollBottom: false,
+    buffer: new MiniTerminalBuffer(80, 10),
+  };
+
+  // Main screen with restricted scroll region
+  rt.buffer.feed("ops@host:~$ cat /etc/hosts\r\n127.0.0.1 localhost\x1b[2;6r");
+  assert.equal(rt.buffer.scrollTop, 1);
+  assert.equal(rt.buffer.scrollBottom, 5);
+  writeTerminalFatalNotice(rt, "[SSHWARD ERROR] SSH handshake failed", "err");
+  assert.equal(rt.lastErrorShown, true);
+  assert.equal(rt.tuiMode, false);
+  assert.equal(rt.buffer.scrollTop, 0);
+  assert.equal(rt.buffer.scrollBottom, 9);
+  const mainText = rt.buffer.getPlainText();
+  assert.ok(mainText.includes("127.0.0.1 localhost"));
+  assert.ok(mainText.includes("[SSHWARD ERROR] SSH handshake failed"));
+
+  // Inside altScreen (kicked / timeout): exits altScreen first so notice survives reconnect
+  rt.buffer.feed("\x1b[?1049hTOP SCREEN");
+  rt.tuiMode = true;
+  writeTerminalFatalNotice(rt, "[SSHWARD KICKED] Terminated by admin", "err");
+  assert.equal(rt.buffer.altScreen, false);
+  assert.equal(rt.tuiMode, false);
+  const afterKick = rt.buffer.getPlainText();
+  assert.ok(afterKick.includes("[SSHWARD KICKED] Terminated by admin"));
+  assert.ok(!afterKick.includes("TOP SCREEN"));
+
+  writeTerminalFatalNotice(rt, "[SSHWARD TIMEOUT] Session idle timeout", "warn");
+  assert.ok(rt.buffer.getPlainText().includes("[SSHWARD TIMEOUT] Session idle timeout"));
+
+  rt.buffer.prepareForReconnect();
+  const afterReconn = rt.buffer.getPlainText();
+  assert.ok(afterReconn.includes("[SSHWARD KICKED] Terminated by admin"));
+  assert.ok(afterReconn.includes("[SSHWARD TIMEOUT] Session idle timeout"));
 });
 
 test("MiniTerminalBuffer writeSystemLine starts on new line after prompt and prepareForReconnect preserves history", () => {
