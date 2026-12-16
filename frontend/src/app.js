@@ -10,6 +10,7 @@ import {
   isMaskedEchoChunk,
   isNormalShellPrompt,
   isSensitiveCommandLine,
+  shouldReconnectTerminalOnKeydown,
   stripAnsiForEcho,
 } from "./terminal.js";
 
@@ -176,11 +177,19 @@ function forceLogout(reason) {
   closeAllOverlays();
   localStorage.removeItem("sshward_token");
   for (const rt of state.terminals.values()) {
+    rt.connectSeq = (rt.connectSeq || 0) + 1;
     if (rt.echoNoEchoTimer) {
       clearTimeout(rt.echoNoEchoTimer);
       rt.echoNoEchoTimer = null;
     }
-    try { rt.ws?.close(); } catch (_) {}
+    if (rt.ws) {
+      rt.ws.onopen = null;
+      rt.ws.onmessage = null;
+      rt.ws.onerror = null;
+      rt.ws.onclose = null;
+      try { rt.ws.close(); } catch (_) {}
+      rt.ws = null;
+    }
   }
   clearSuggestionsUI();
   state.terminals.clear();
@@ -373,6 +382,24 @@ function closeAllOverlays() {
   }
 }
 
+function hasOpenOverlay() {
+  return Boolean(
+    $("backdrop")?.classList.contains("open")
+    || !$("term-context-menu")?.classList.contains("hidden")
+    || !$("theme-popover")?.classList.contains("hidden"),
+  );
+}
+
+function isOtherInteractiveControl(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  const ime = $("term-ime-input");
+  const out = $("term-output");
+  if (target === ime || target === out || (out && out.contains(target))) {
+    return false;
+  }
+  return Boolean(target.closest("input, textarea, select, button, a, [contenteditable='true']"));
+}
+
 function openDrawer(id) {
   closeAllOverlays();
   $("backdrop").classList.add("open");
@@ -529,6 +556,8 @@ async function openAssetTerminal(assetId) {
     rt = {
       assetId,
       ws: null,
+      connectSeq: 0,
+      hasConnectedBefore: false,
       status: "connecting",
       sessionId: "",
       tuiMode: false,
@@ -551,17 +580,31 @@ async function openAssetTerminal(assetId) {
     state.terminals.set(assetId, rt);
   }
   if (!rt.ws || rt.ws.readyState === WebSocket.CLOSED || rt.ws.readyState === WebSocket.CLOSING) {
-    await connectTerminalWs(assetId);
+    await connectTerminalWs(assetId, { preserveHistory: rt.hasConnectedBefore });
   } else {
     renderWorkbenchAll();
   }
   focusTerminalIme();
 }
 
-async function connectTerminalWs(assetId) {
+function reconnectActiveTerminal({ force = false } = {}) {
+  const assetId = state.activeTabAssetId;
+  const rt = assetId ? state.terminals.get(assetId) : null;
+  if (!assetId || !rt) return false;
+  if (!force && rt.status === "connecting") return false;
+  connectTerminalWs(assetId, { preserveHistory: true, force });
+  focusTerminalIme();
+  return true;
+}
+
+async function connectTerminalWs(assetId, { preserveHistory = false, force = false } = {}) {
   const asset = getAsset(assetId);
   const rt = state.terminals.get(assetId);
-  if (!asset || !rt) return;
+  if (!asset || !rt) return false;
+  if (!force && rt.status === "connecting") return false;
+
+  rt.connectSeq = (rt.connectSeq || 0) + 1;
+  const seq = rt.connectSeq;
 
   if (rt.ws) {
     rt.ws.onopen = null;
@@ -569,6 +612,7 @@ async function connectTerminalWs(assetId) {
     rt.ws.onerror = null;
     rt.ws.onclose = null;
     try { rt.ws.close(); } catch (_) {}
+    rt.ws = null;
   }
   rt.status = "connecting";
   rt.tuiMode = false;
@@ -576,9 +620,15 @@ async function connectTerminalWs(assetId) {
   rt.replMode = false;
   rt.forceScrollBottom = true;
   resetInputLineState(rt, { clearSensitive: true });
-  rt.buffer.clear();
+  if (preserveHistory) {
+    rt.buffer.prepareForReconnect();
+  } else {
+    rt.buffer.clear();
+  }
   rt.buffer.writeSystemLine(
-    `[SSHWard] 正在为 ${asset.name} (${asset.host}:${asset.port}) 签发一次性 WebSocket Ticket...`,
+    preserveHistory
+      ? `[SSHWard] 正在重新连接 ${asset.name} (${asset.host}:${asset.port})，签发一次性 WebSocket Ticket...`
+      : `[SSHWard] 正在为 ${asset.name} (${asset.host}:${asset.port}) 签发一次性 WebSocket Ticket...`,
     "sys",
   );
   renderWorkbenchAll();
@@ -588,6 +638,9 @@ async function connectTerminalWs(assetId) {
       method: "POST",
       body: JSON.stringify({ asset_id: assetId }),
     });
+    if (state.terminals.get(assetId) !== rt || rt.connectSeq !== seq) {
+      return false;
+    }
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${location.host}/ws/terminal/${encodeURIComponent(assetId)}?ticket=${encodeURIComponent(ticketResp.ticket)}`;
     const socket = new WebSocket(url);
@@ -596,7 +649,8 @@ async function connectTerminalWs(assetId) {
 
     const decoder = new TextDecoder("utf-8", { fatal: false });
     socket.onopen = () => {
-      if (rt.ws !== socket) return;
+      if (state.terminals.get(assetId) !== rt || rt.ws !== socket || rt.connectSeq !== seq) return;
+      rt.hasConnectedBefore = true;
       rt.status = "open";
       syncTerminalGridSize(true);
       renderWorkbenchAll();
@@ -604,7 +658,7 @@ async function connectTerminalWs(assetId) {
     };
 
     socket.onmessage = (ev) => {
-      if (rt.ws !== socket) return;
+      if (state.terminals.get(assetId) !== rt || rt.ws !== socket || rt.connectSeq !== seq) return;
       if (typeof ev.data === "string") {
         try {
           const msg = JSON.parse(ev.data);
@@ -667,21 +721,23 @@ async function connectTerminalWs(assetId) {
     };
 
     socket.onerror = () => {
-      if (rt.ws !== socket) return;
+      if (state.terminals.get(assetId) !== rt || rt.ws !== socket || rt.connectSeq !== seq) return;
       rt.lastErrorShown = true;
       rt.buffer.writeSystemLine("[SSHWARD ERROR] WebSocket 通道异常，请检查网络、凭证认证方式或服务端日志。", "err");
       if (state.activeTabAssetId === assetId) scheduleTerminalRender(rt);
     };
 
     socket.onclose = (ev) => {
-      if (rt.ws !== socket) return;
+      if (state.terminals.get(assetId) !== rt || rt.ws !== socket || rt.connectSeq !== seq) return;
+      rt.ws = null;
       rt.status = "closed";
       rt.tuiMode = false;
+      rt.forceScrollBottom = true;
       resetInputLineState(rt, { clearSensitive: true });
       const reasonSuffix = ev && (ev.code !== 1000 || ev.reason)
         ? ` (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`
         : "";
-      rt.buffer.writeSystemLine(`[SSHWard] 终端 WebSocket 连接已关闭${reasonSuffix}。`, "warn");
+      rt.buffer.writeSystemLine(`[SSHWard] 终端 WebSocket 连接已关闭${reasonSuffix}。按 Enter 键可直接重新连接。`, "warn");
       if (ev && ev.code === 1006 && !rt.lastErrorShown) {
         rt.buffer.writeSystemLine(
           "[提示] 若服务器拒绝认证，请确认凭证认证方式（Private Key / Password）与目标主机配置匹配。",
@@ -689,17 +745,41 @@ async function connectTerminalWs(assetId) {
         );
       }
       renderWorkbenchAll();
+      const activeEl = document.activeElement;
+      if (
+        state.currentView === "workbench"
+        && state.activeTabAssetId === assetId
+        && !hasOpenOverlay()
+        && (
+          activeEl === document.body
+          || activeEl === $("term-output")
+          || activeEl === $("term-ime-input")
+          || activeEl === $("btn-term-disconnect")
+        )
+      ) {
+        focusTerminalIme();
+      }
     };
+    return true;
   } catch (err) {
+    if (state.terminals.get(assetId) !== rt || rt.connectSeq !== seq) {
+      return false;
+    }
+    rt.ws = null;
     rt.status = "error";
-    rt.buffer.writeSystemLine(`[SSHWard] 建连失败: ${err.message}`, "err");
+    rt.forceScrollBottom = true;
+    rt.buffer.writeSystemLine(`[SSHWard] 建连失败: ${err.message}（按 Enter 键可重试连接）`, "err");
     showToast(`建连失败: ${err.message}`, "danger");
     renderWorkbenchAll();
+    return false;
   }
 }
 
 function closeTerminalTab(assetId) {
   const rt = state.terminals.get(assetId);
+  if (rt) {
+    rt.connectSeq = (rt.connectSeq || 0) + 1;
+  }
   if (rt?.echoNoEchoTimer) {
     clearTimeout(rt.echoNoEchoTimer);
     rt.echoNoEchoTimer = null;
@@ -710,6 +790,7 @@ function closeTerminalTab(assetId) {
     rt.ws.onerror = null;
     rt.ws.onclose = null;
     try { rt.ws.close(); } catch (_) {}
+    rt.ws = null;
   }
   state.terminals.delete(assetId);
   state.openTabIds = state.openTabIds.filter((id) => id !== assetId);
@@ -839,7 +920,7 @@ function syncTerminalGridSize(forceSend = false) {
 function sendRawToActiveTerminal(text) {
   const rt = state.terminals.get(state.activeTabAssetId);
   if (!rt?.ws || rt.ws.readyState !== WebSocket.OPEN) {
-    showToast("当前终端未连接，请先连接或点击重连", "warn");
+    showToast("当前终端未连接，请按 Enter 键或点击「重连」恢复连接", "warn");
     return false;
   }
   rt.ws.send(textEncoder.encode(text));
@@ -1495,6 +1576,7 @@ function renderWorkbenchTabsAndTerminal() {
       state.suggestDismissed = false;
       clearSuggestionsUI();
       renderWorkbenchAll();
+      focusTerminalIme();
     };
   });
   tabsBar.querySelectorAll("[data-close-tab]").forEach((btn) => {
@@ -1507,6 +1589,8 @@ function renderWorkbenchTabsAndTerminal() {
   const activeId = state.activeTabAssetId;
   const asset = getAsset(activeId);
   const rt = state.terminals.get(activeId);
+  const reconnectBtn = $("btn-term-reconnect");
+  const disconnectBtn = $("btn-term-disconnect");
   if (!asset || !rt) {
     $("wb-jump-chain").innerHTML = `<span style="color:var(--text-muted);">未选中终端标签页</span>`;
     $("wb-conn-badge").className = "pill";
@@ -1520,6 +1604,14 @@ function renderWorkbenchTabsAndTerminal() {
     delete $("term-output").dataset.termBufId;
     $("term-output").textContent = "请选择左侧资产或按 ⌘K / Ctrl+K 建立 SSH 终端连接，然后直接在此终端区域键入命令（支持 → / Alt+Enter 补全、选中复制与粘贴）。";
     $("btn-toggle-sftp").disabled = true;
+    if (reconnectBtn) {
+      reconnectBtn.disabled = true;
+      reconnectBtn.textContent = "重连";
+      reconnectBtn.title = "重新连接当前标签页";
+    }
+    if (disconnectBtn) {
+      disconnectBtn.disabled = true;
+    }
     $("sftp-drawer").classList.remove("open");
     clearSuggestionsUI();
     updateSuggestToolbarButton();
@@ -1541,6 +1633,17 @@ function renderWorkbenchTabsAndTerminal() {
   } else {
     connEl.className = "pill pill-red";
     connEl.textContent = "已断开";
+  }
+
+  if (reconnectBtn) {
+    reconnectBtn.disabled = rt.status === "connecting";
+    reconnectBtn.textContent = rt.status === "connecting" ? "连接中..." : "重连";
+    reconnectBtn.title = (rt.status === "closed" || rt.status === "error")
+      ? "重新连接当前标签页（也可在终端区直接按 Enter 键重连）"
+      : "重新连接当前标签页";
+  }
+  if (disconnectBtn) {
+    disconnectBtn.disabled = rt.status !== "open" && rt.status !== "connecting";
   }
 
   const tofuEl = $("wb-tofu-badge");
@@ -2954,6 +3057,26 @@ function bindEvents() {
       hideTermContextMenu();
       $("theme-popover").classList.add("hidden");
       closeAllOverlays();
+    } else {
+      const rt = state.activeTabAssetId ? state.terminals.get(state.activeTabAssetId) : null;
+      if (shouldReconnectTerminalOnKeydown({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        repeat: e.repeat,
+        isComposing: e.isComposing,
+        keyCode: e.keyCode,
+        status: rt?.status || "",
+        currentView: state.currentView,
+        hasActiveTab: Boolean(rt),
+        hasOpenOverlay: hasOpenOverlay(),
+        targetIsOtherControl: isOtherInteractiveControl(e.target),
+      })) {
+        e.preventDefault();
+        reconnectActiveTerminal({ force: false });
+      }
     }
   });
 
@@ -3067,7 +3190,7 @@ function bindEvents() {
   });
 
   ime.addEventListener("keydown", (e) => {
-    if (state.imeComposing) return;
+    if (state.imeComposing || e.isComposing || e.keyCode === 229) return;
     const rt = state.terminals.get(state.activeTabAssetId);
     if (!rt) return;
 
@@ -3176,6 +3299,28 @@ function bindEvents() {
 
     if (key === "Enter") {
       e.preventDefault();
+      e.stopPropagation();
+      if (shouldReconnectTerminalOnKeydown({
+        key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        repeat: e.repeat,
+        isComposing: e.isComposing,
+        keyCode: e.keyCode,
+        status: rt.status,
+        currentView: state.currentView,
+        hasActiveTab: true,
+        hasOpenOverlay: hasOpenOverlay(),
+        targetIsOtherControl: false,
+      })) {
+        reconnectActiveTerminal({ force: false });
+        return;
+      }
+      if (rt.status !== "open") {
+        return;
+      }
       sendRawToActiveTerminal("\r");
       if (!rt.tuiMode) {
         if (!rt.sensitiveMode && !rt.lineContainsSecret && !rt.replMode) {
@@ -3354,11 +3499,24 @@ function bindEvents() {
     }
   };
   $("btn-term-reconnect").onclick = () => {
-    if (state.activeTabAssetId) connectTerminalWs(state.activeTabAssetId);
+    reconnectActiveTerminal({ force: true });
   };
   $("btn-term-disconnect").onclick = () => {
-    const rt = state.terminals.get(state.activeTabAssetId);
-    if (rt?.ws) rt.ws.close();
+    const assetId = state.activeTabAssetId;
+    const rt = assetId ? state.terminals.get(assetId) : null;
+    if (!rt) return;
+    if (rt.ws) {
+      try { rt.ws.close(); } catch (_) {}
+    } else if (rt.status === "connecting") {
+      rt.connectSeq = (rt.connectSeq || 0) + 1;
+      rt.status = "closed";
+      rt.tuiMode = false;
+      rt.forceScrollBottom = true;
+      resetInputLineState(rt, { clearSensitive: true });
+      rt.buffer.writeSystemLine("[SSHWard] 已取消当前建连。按 Enter 键可直接重新连接。", "warn");
+      renderWorkbenchAll();
+    }
+    focusTerminalIme();
   };
 
   // Suggest mode switcher & Linked SFTP

@@ -12,6 +12,7 @@ import {
   isNormalShellPrompt,
   isSensitiveCommandLine,
   renderCastFrameHtml,
+  shouldReconnectTerminalOnKeydown,
   stripAnsiForEcho,
 } from "./src/terminal.js";
 
@@ -508,4 +509,73 @@ test("MiniTerminalBuffer handles scrollBottom IL/DL, main-screen DL scrollback, 
   assert.equal(b6.screen.length, 12);
   assert.equal(b6.screen[0].length, 60);
   assert.ok(b6.getPlainText().startsWith("main screen text"));
+});
+
+test("shouldReconnectTerminalOnKeydown allows plain Enter only on disconnected active workbench terminal", () => {
+  const base = {
+    key: "Enter",
+    status: "closed",
+    currentView: "workbench",
+    hasActiveTab: true,
+    hasOpenOverlay: false,
+    targetIsOtherControl: false,
+  };
+  assert.equal(shouldReconnectTerminalOnKeydown(base), true);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, status: "error" }), true);
+
+  // Must not trigger when open or connecting
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, status: "open" }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, status: "connecting" }), false);
+
+  // Must not trigger with modifiers, auto-repeat, or IME composition
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, ctrlKey: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, metaKey: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, altKey: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, shiftKey: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, repeat: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, isComposing: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, keyCode: 229 }), false);
+
+  // Must not trigger outside workbench, without active tab, with overlay, on other control, or on other keys
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, currentView: "assets" }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, hasActiveTab: false }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, hasOpenOverlay: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, targetIsOtherControl: true }), false);
+  assert.equal(shouldReconnectTerminalOnKeydown({ ...base, key: " " }), false);
+});
+
+test("MiniTerminalBuffer writeSystemLine starts on new line after prompt and prepareForReconnect preserves history", () => {
+  const buf = new MiniTerminalBuffer(80, 10);
+  // Start at column 0: no leading blank line; trailing \r\n places cursor on row 1
+  buf.writeSystemLine("[SSHWard] connected", "sys");
+  assert.equal(buf.cursorRow, 1);
+  assert.equal(buf.getPlainText(), "[SSHWard] connected\n");
+
+  // Remote prompt without trailing newline, plus interrupted CSI sequence before disconnect
+  buf.feed("rangh@workstation:~/app$ \x1b[32");
+  buf.writeSystemLine("[SSHWARD ERROR] WebSocket 通道异常", "err");
+  const linesAfterErr = buf.getPlainText().split("\n");
+  assert.equal(linesAfterErr[0], "[SSHWard] connected");
+  assert.equal(linesAfterErr[1], "rangh@workstation:~/app$");
+  assert.equal(linesAfterErr[2], "[SSHWARD ERROR] WebSocket 通道异常");
+
+  // Subsequent system line starts at col 0 without extra blank gap
+  buf.writeSystemLine("[SSHWard] 终端 WebSocket 连接已关闭。按 Enter 键可直接重新连接。", "warn");
+  const linesAfterClose = buf.getPlainText().split("\n");
+  assert.equal(linesAfterClose[3], "[SSHWard] 终端 WebSocket 连接已关闭。按 Enter 键可直接重新连接。");
+
+  // prepareForReconnect preserves main-screen history and exits stale altScreen / SGR / scroll region
+  buf.feed("\x1b[?1049h\x1b[2;6r\x1b[31mvim inside altScreen");
+  assert.equal(buf.altScreen, true);
+  buf.prepareForReconnect();
+  assert.equal(buf.altScreen, false);
+  assert.equal(buf.scrollTop, 0);
+  assert.equal(buf.scrollBottom, buf.rows - 1);
+  assert.equal(buf.parserState, "normal");
+  assert.deepEqual(buf.sgr, { fg: "", bg: "", bold: false, dim: false, inv: false });
+  buf.writeSystemLine("[SSHWard] 正在重新连接...", "sys");
+  const finalLines = buf.getPlainText().split("\n");
+  assert.ok(finalLines.includes("rangh@workstation:~/app$"));
+  assert.ok(finalLines.includes("[SSHWard] 正在重新连接..."));
+  assert.ok(!finalLines.some((l) => l.includes("vim inside altScreen")));
 });

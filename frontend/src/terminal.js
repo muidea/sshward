@@ -206,9 +206,23 @@ export class MiniTerminalBuffer {
     return true;
   }
 
+  prepareForReconnect() {
+    if (this.altScreen) {
+      this.#leaveAltScreen();
+    }
+    this.scrollTop = 0;
+    this.scrollBottom = this.rows - 1;
+    this.parserState = "normal";
+    this.csiBuf = "";
+    this.sgr = { fg: "", bg: "", bold: false, dim: false, inv: false };
+  }
+
   writeSystemLine(text, kind = "sys") {
     const prefix = kind === "err" ? "\x1b[31m" : kind === "warn" ? "\x1b[33m" : "\x1b[36m";
-    this.feed(`${prefix}${text}\x1b[0m\r\n`);
+    this.parserState = "normal";
+    this.csiBuf = "";
+    const leading = this.cursorCol > 0 ? "\r\n" : "";
+    this.feed(`${leading}${prefix}${text}\x1b[0m\r\n`);
   }
 
   #clearOverwrittenWide(row, col) {
@@ -1389,6 +1403,30 @@ export function advanceCastReplay(cast, targetTime) {
     html: changed ? cast._replayBuf.renderHtml({ focused: false }) : null,
     plainText: cast._replayBuf.getPlainText(),
   };
+}
+
+export function shouldReconnectTerminalOnKeydown({
+  key,
+  ctrlKey = false,
+  metaKey = false,
+  altKey = false,
+  shiftKey = false,
+  repeat = false,
+  isComposing = false,
+  keyCode = 0,
+  status = "",
+  currentView = "workbench",
+  hasActiveTab = true,
+  hasOpenOverlay = false,
+  targetIsOtherControl = false,
+} = {}) {
+  if (key !== "Enter") return false;
+  if (ctrlKey || metaKey || altKey || shiftKey || repeat) return false;
+  if (isComposing || keyCode === 229) return false;
+  if (currentView !== "workbench" || !hasActiveTab || hasOpenOverlay || targetIsOtherControl) {
+    return false;
+  }
+  return status === "closed" || status === "error";
 }
 
 export function renderCastFrameHtml(cast, targetTime) {
